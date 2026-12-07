@@ -13,10 +13,12 @@ from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango
 class FilmRoll(Gtk.ScrolledWindow):
     THUMB = 150          # the larger side of a thumbnail, in pixels
 
-    def __init__(self, on_open=None):
-        '''on_open(key) is called when an image is double clicked.'''
+    def __init__(self, on_open=None, on_menu=None):
+        '''on_open(key) is called when an image is double clicked, and
+        on_menu(key, event) when it is right clicked.'''
         super().__init__()
         self.on_open = on_open
+        self.on_menu = on_menu
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.set_size_request(self.THUMB + 34, -1)
         self.set_can_focus(False)          # keys belong to the main window
@@ -87,7 +89,27 @@ class FilmRoll(Gtk.ScrolledWindow):
         if event.type == Gdk.EventType._2BUTTON_PRESS and self.on_open:
             self.on_open(key)
             return True
+        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3 and self.on_menu:
+            self.on_menu(key, event)
+            return True
         return False
+
+    def remove_image(self, key):
+        item = self.items.pop(key, None)
+        if item is not None:
+            self.box.remove(item)
+            self.count -= 1
+
+    def keys(self):
+        '''The keys of all images, from the top.'''
+        names = {id(v): k for k, v in self.items.items()}
+        return [names[id(c)] for c in self.box.get_children() if id(c) in names]
+
+    def last_key(self):
+        '''The key of the newest (bottom) image, or None.'''
+        names = {id(v): k for k, v in self.items.items()}
+        children = self.box.get_children()
+        return names.get(id(children[-1])) if children else None
 
     def scroll_to_end(self):
         adj = self.get_vadjustment()

@@ -88,6 +88,19 @@ class Controls:
             None,
             ('Reset capture _index to 1', '1', a.reset_index),
         ]))
+        tools_menu = self.menu('_Tools', [
+            ('Open directory in _darktable', 'D', a.open_directory_in_darktable),
+        ])
+        if a.tools:
+            sub = Gtk.Menu()
+            for tool in a.tools:
+                it = Gtk.MenuItem.new_with_label(tool['name'])
+                it.connect('activate', lambda i, t=tool: a.open_with(t))
+                sub.append(it)
+            head = Gtk.MenuItem.new_with_mnemonic('Open _last capture with')
+            head.set_submenu(sub)
+            tools_menu.get_submenu().append(head)
+        bar.append(tools_menu)
         bar.append(self.menu('_Help', [
             ('_Keyboard shortcuts', 'F1', a.show_help),
         ]))
@@ -151,6 +164,8 @@ class Controls:
         push('EV +', 'Exposure compensation up (+)', lambda: a.change_exposure(+1),
              camera_only=True)
         sep()
+        push('darktable', 'Open the current directory in darktable (D)',
+             a.open_directory_in_darktable, ('darktable',))
         push('Directories', 'Browse, create and pick the film directory (d)',
              a.show_directories, ('folder-open', 'folder', 'folder-symbolic'))
         push('Film info', 'Edit the info of this film directory (i)',

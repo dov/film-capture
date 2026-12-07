@@ -30,6 +30,38 @@ FORMATS = ['35 mm negative strips', '35 mm slides', '120', '110', '126',
            '4x5', 'Other']
 
 
+STATE_FILE = os.path.join(os.path.expanduser('~'), '.config', 'film-capture', 'state.json')
+
+
+def load_last_directory():
+    '''The directory that was in use when the program was last used, if it
+    still exists.'''
+    try:
+        with open(STATE_FILE, encoding='utf-8') as f:
+            path = json.load(f).get('last_directory')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return path if isinstance(path, str) and os.path.isdir(path) else None
+
+
+def save_last_directory(path):
+    try:
+        try:
+            with open(STATE_FILE, encoding='utf-8') as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                state = {}
+        except (OSError, ValueError):
+            state = {}
+        state['last_directory'] = os.path.abspath(path)
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(state, f, indent=2)
+        os.replace(STATE_FILE + '.tmp', STATE_FILE)
+    except OSError:
+        pass                    # not important enough to complain about
+
+
 def read_info(directory):
     '''The film.json of a directory as a dict ({} if there is none).'''
     try:

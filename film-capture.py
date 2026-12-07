@@ -31,6 +31,7 @@ from filmroll import FilmRoll
 from imagedialog import ImageDialog
 import xmpmeta
 import filmdir
+import tools
 from menus import Controls
 
 CAPTURE_LOG = 'capture_log.jsonl'
@@ -41,7 +42,7 @@ gi.require_version('Giv', '1.0')
 gi.require_version('Gst', '1.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gst, GdkPixbuf, GLib, Giv, Gtk, Gdk, Pango
+from gi.repository import Gst, GdkPixbuf, GLib, Giv, Gtk, Gdk, Pango, Gio
 
 def find_video_device(name='USB Video'):
     """Find the /dev/videoN capture node of the camera called `name`."""
@@ -88,6 +89,49 @@ def load_thumbnail(path, size=320):
     except Exception:
         return None
 
+def load_embedded(path, size=2400):
+    '''An RGB array of the biggest JPEG of a raw file (the camera's own full
+    size one), reduced to at most size pixels. A JPEG file is read as it is.
+    Returns (array, (width, height) of the JPEG before the reduction), or None
+    if that fails.'''
+    try:
+        if os.path.splitext(path)[1].lower() in ('.jpg', '.jpeg'):
+            img = Image.open(path)
+        else:
+            data = tools.embedded_jpeg(path)
+            if not data:
+                return None
+            img = Image.open(io.BytesIO(data))
+        full = img.size
+        img.draft('RGB', (size, size))
+        img = img.convert('RGB')
+        img.thumbnail((size, size))
+        return np.asarray(img), full
+    except Exception:
+        return None
+
+
+def image_size(path):
+    '''(width, height) in pixels of an image file as stored (a RAW's full
+    size, not its preview), or None.'''
+    try:
+        if os.path.splitext(path)[1].lower() in ('.jpg', '.jpeg'):
+            return Image.open(path).size
+        out = subprocess.run(['exiftool', '-s3', '-ImageWidth', '-ImageHeight', path],
+                             capture_output=True, timeout=30).stdout.split()
+        return (int(out[0]), int(out[1]))
+    except Exception:
+        return None
+
+
+def size_text(size, orientation=0):
+    '''"6960 x 4640 px", as the image is shown (swapped if turned a quarter).'''
+    if not size:
+        return ''
+    w, h = size if orientation % 2 == 0 else size[::-1]
+    return f"{w} \u00d7 {h} px"
+
+
 class GTKApp:
     # The camera's zoom command accepts 5 and 10, but ON THIS CAMERA BOTH GIVE
     # THE SAME VIEW: a 1392x928 crop, which is 1:1 with the 6960x4640 sensor
@@ -112,6 +156,7 @@ class GTKApp:
         self.thumb_raw = None       # small unmagnified frame, for the navigation map
         self.thumb_cache = (None, None)
         self.last_pixbuf = None     # the image that is shown
+        self.view_size = None       # its size in pixels
         self.pipeline = None
         self.help_window = None
 
@@ -133,11 +178,12 @@ class GTKApp:
         # Layout: image viewer above a status bar
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.window.add(vbox)
+        self.tools = tools.load_tools()     # programs to open images with
         self.controls = Controls(self)
         vbox.pack_start(self.controls.menubar, False, False, 0)
         vbox.pack_start(self.controls.toolbar, False, False, 0)
         # The viewer, with the roll of captured images to its right
-        self.roll = FilmRoll(on_open=self.open_image)
+        self.roll = FilmRoll(on_open=self.open_image, on_menu=self.show_roll_menu)
         self.roll_data = {}         # path -> what the roll needs to redraw an image
         self.dialogs = {}           # path -> open ImageDialog
         self.roll_history = 0       # earlier captures put in the roll so far
@@ -382,7 +428,8 @@ class GTKApp:
             if arr is None:
                 arr = load_thumbnail(fallback)       # the preview we saved
             if arr is not None:
-                GLib.idle_add(self.roll_add, arr, path, negative, orientation)
+                GLib.idle_add(self.roll_add, arr, path, negative, orientation, False,
+                              image_size(path))
         threading.Thread(target=work, daemon=True).start()
 
     def next_capture_index(self):
@@ -397,6 +444,7 @@ class GTKApp:
         number of the next capture.'''
         cwd = os.getcwd()
         self.window.set_title(f"Film capture - {cwd}")
+        filmdir.save_last_directory(cwd)
         self.roll.clear()
         self.roll_data = {}
         self.roll_history = 0
@@ -470,17 +518,18 @@ class GTKApp:
                     negative, orientation = xmpmeta.is_negative(tags), xmpmeta.rotation(tags)
                 except (OSError, xmpmeta.MetaError, subprocess.SubprocessError, ValueError):
                     negative, orientation = False, 0
-                GLib.idle_add(self.roll_add, arr, path, negative, orientation, True)
+                GLib.idle_add(self.roll_add, arr, path, negative, orientation, True,
+                              image_size(path))
                 n += 1
             self.status(f"Loaded {n} earlier captures into the roll")
         threading.Thread(target=work, daemon=True).start()
 
-    def roll_add(self, arr, path, negative, orientation, history=False):
+    def roll_add(self, arr, path, negative, orientation, history=False, size=None):
         # Shown the way the image looked in the viewer when it was captured
         if os.path.dirname(path) != os.getcwd():
             return False                 # from a directory that was left
         self.roll_data[path] = dict(arr=arr, negative=negative,
-                                    orientation=orientation)
+                                    orientation=orientation, size=size)
         if path in self.roll.items:
             # The same file name captured again: replace the old entry
             self.roll.update_image(path, *self.roll_item(path))
@@ -495,42 +544,209 @@ class GTKApp:
     def roll_item(self, path):
         '''What the roll shows for an image: (pixbuf, caption, tooltip, badge).'''
         d = self.roll_data[path]
-        tooltip = (os.path.abspath(path) + ("\nNegative" if d['negative'] else "")
+        tooltip = (os.path.abspath(path)
+                   + (f"\n{size_text(d['size'], d['orientation'])}" if d.get('size') else "")
+                   + ("\nNegative" if d['negative'] else "")
                    + (f"\nRotated {d['orientation'] * 90}\u00b0" if d['orientation'] else ""))
         return (self.make_pixbuf(d['arr'], d['negative'], d['orientation']),
                 os.path.basename(path), tooltip,
                 "NEGATIVE" if d['negative'] else None)
 
+    # -- right click menu of the roll, and external tools ----------------
+    def show_roll_menu(self, path, event):
+        menu = Gtk.Menu()
+        open_item = Gtk.MenuItem.new_with_label('Open (tags and comment)...')
+        open_item.connect('activate', lambda i: self.open_image(path))
+        menu.append(open_item)
+        if self.tools:
+            with_item = Gtk.MenuItem.new_with_label('Open with')
+            sub = Gtk.Menu()
+            for tool in self.tools:
+                it = Gtk.MenuItem.new_with_label(tool['name'])
+                it.connect('activate', lambda i, t=tool: self.open_with(t, path))
+                sub.append(it)
+            with_item.set_submenu(sub)
+            menu.append(with_item)
+        menu.append(Gtk.SeparatorMenuItem())
+        delete_item = Gtk.MenuItem.new_with_label('Delete...')
+        delete_item.connect('activate', lambda i: self.delete_image(path))
+        menu.append(delete_item)
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def last_capture(self):
+        return self.roll.last_key()
+
+    def open_with(self, tool, path=None):
+        '''Open an image (default: the newest in the roll) with a tool. Making
+        the file the tool needs (an export) may take a while: thread.'''
+        path = path or self.last_capture()
+        if path is None:
+            self.status("No image in the roll")
+            return
+
+        def work():
+            try:
+                try:
+                    k = xmpmeta.rotation(xmpmeta.read(path)[0])
+                except (OSError, xmpmeta.MetaError, subprocess.SubprocessError, ValueError):
+                    k = 0
+                target = tools.prepare(tool, path, k, self.status)
+                argv = tools._argv(tool['command'], file=target, dir=os.path.dirname(path))
+                tools.launch(argv)
+                self.status(f"Opened {os.path.basename(target)} with {tool['name']}")
+            except (tools.ToolError, OSError, subprocess.SubprocessError) as e:
+                self.status(f"{tool['name']}: {e}")
+        self.status(f"Opening {os.path.basename(path)} with {tool['name']}...")
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_directory_in_darktable(self):
+        tool = next((t for t in self.tools if t.get('directory')), None)
+        if tool is None:
+            self.status("darktable was not found")
+            return
+        try:
+            # Make sure that the sidecars carry the rotation tags as darktable edits
+            try:
+                n = xmpmeta.sync_directory(os.getcwd())
+            except OSError:
+                n = 0
+            tools.open_directory(tool, os.getcwd())
+            self.status(f"Opening {os.getcwd()} in {tool['name']}..."
+                        + (f" (rotation written to {n} sidecars)" if n else ""))
+        except tools.ToolError as e:
+            self.status(str(e))
+
+    def delete_image(self, path):
+        '''Ask, then move a capture, its sidecar and the files made from it
+        to the trash.'''
+        files = tools.related_files(path)
+        name = os.path.basename(path)
+        dialog = Gtk.MessageDialog(
+            transient_for=self.window, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            text=f"Delete {name}?")
+        dialog.format_secondary_text(
+            "These files are moved to the trash:\n" +
+            "\n".join(os.path.relpath(f) for f in files))
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        yes = dialog.add_button("Move to trash", Gtk.ResponseType.OK)
+        yes.get_style_context().add_class('destructive-action')
+        answer = dialog.run()
+        dialog.destroy()
+        if answer != Gtk.ResponseType.OK:
+            return
+        failed = []
+        for f in files:
+            try:
+                Gio.File.new_for_path(f).trash(None)
+            except GLib.Error as e:
+                failed.append((f, e.message))
+        if failed:
+            # No trash here (e.g. another disk): offer to delete for good
+            ask = Gtk.MessageDialog(
+                transient_for=self.window, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                text="The trash cannot be used here")
+            ask.format_secondary_text(
+                f"{failed[0][1]}\n\nDelete these files permanently?\n" +
+                "\n".join(os.path.relpath(f) for f, _ in failed))
+            ask.add_button("Keep them", Gtk.ResponseType.CANCEL)
+            ask.add_button("Delete permanently", Gtk.ResponseType.OK).get_style_context().add_class('destructive-action')
+            answer = ask.run()
+            ask.destroy()
+            left = []
+            for f, _ in failed:
+                try:
+                    if answer == Gtk.ResponseType.OK:
+                        os.remove(f)
+                    else:
+                        left.append(f)
+                except OSError:
+                    left.append(f)
+            if left:
+                self.status(f"Not deleted: {', '.join(os.path.basename(f) for f in left)}")
+                if path in left:
+                    return           # the capture itself is still there
+        self.log_event(event='delete', target=path, files=files)
+        if path in self.dialogs:
+            self.dialogs[path].destroy()
+        self.roll.remove_image(path)
+        self.roll_data.pop(path, None)
+        self.status(f"Deleted {name}")
+
     def open_image(self, path):
         '''Double click in the roll: a window with the image, for editing
-        its tags and comment.'''
+        its tags and comment. Previous / Next in it move through the roll.'''
         if path in self.dialogs:
             self.dialogs[path].present()
             return
-        d = self.roll_data[path]
-        try:
-            tags, comment = xmpmeta.read(path)
-        except (OSError, xmpmeta.MetaError, subprocess.SubprocessError) as e:
-            self.status(f"Could not read the tags of {path}: {e}")
-            return
-        # A bigger picture than the thumbnail, shown like the viewer showed it
-        big = load_thumbnail(path, 1400) if os.path.exists(path) else None
-        arr = d['arr'] if big is None else big
-        negative = d['negative']
-
-        def render(k):
-            return self.make_pixbuf(arr, negative, k)
-
-        def save(new_tags, new_comment):
-            xmpmeta.write(path, new_tags, new_comment)
-            d['negative'] = xmpmeta.is_negative(new_tags)
-            d['orientation'] = xmpmeta.rotation(new_tags)
-            self.roll.update_image(path, *self.roll_item(path))
-            self.status(f"Saved tags and comment of {os.path.basename(path)}")
-
         self.dialogs[path] = ImageDialog(
-            self.window, os.path.basename(path), render, d['orientation'], tags, comment,
-            on_save=save, on_close=lambda: self.dialogs.pop(path, None))
+            self.window, path, self.dialog_data, self.roll_neighbor,
+            on_save=self.save_image_meta,
+            on_close=lambda key: self.dialogs.pop(key, None),
+            on_switch=self.dialog_switch)
+
+    def roll_neighbor(self, path, delta):
+        keys = self.roll.keys()
+        try:
+            i = keys.index(path) + delta
+        except ValueError:
+            return None
+        return keys[i] if 0 <= i < len(keys) else None
+
+    def dialog_data(self, path):
+        '''What the image window needs to show an image of the roll.'''
+        d = self.roll_data[path]
+        tags, comment = xmpmeta.read(path)
+        # A bigger picture than the thumbnail, shown like the viewer showed it
+        big = load_embedded(path) if os.path.exists(path) else None
+        arr, embedded_size = (d['arr'], None) if big is None else big
+        negative = d['negative']
+        keys = self.roll.keys()
+        # darktable does the negative itself if its history has negadoctor
+        try:
+            with open(path + '.xmp', encoding='utf-8') as f:
+                own_negative = 'negadoctor' in xmpmeta.history_modules(f.read())
+        except OSError:
+            own_negative = False
+
+        def develop(done):
+            def work():
+                try:
+                    out = tools.develop(path, 'view', self.status)
+                    pic = np.asarray(Image.open(out).convert('RGB'))
+                    result = (pic, None)
+                except Exception as e:          # ToolError, OSError, PIL...
+                    result = (None, str(e))
+                GLib.idle_add(lambda: done(*result))
+            threading.Thread(target=work, daemon=True).start()
+        return dict(title=os.path.basename(path),
+                    render=lambda k: self.make_pixbuf(arr, negative, k),
+                    render_developed=lambda pic, k: self.make_pixbuf(
+                        pic, negative and not own_negative, k),
+                    develop=develop,
+                    orientation=d['orientation'], tags=tags, comment=comment,
+                    size=d.get('size'), embedded_size=embedded_size,
+                    position=(keys.index(path) + 1, len(keys)))
+
+    def dialog_switch(self, dialog, new):
+        '''The image window wants to show another image. Not if that one is
+        open in a window of its own.'''
+        if new in self.dialogs:
+            self.dialogs[new].present()
+            return False
+        self.dialogs.pop(dialog.key, None)
+        self.dialogs[new] = dialog
+        return True
+
+    def save_image_meta(self, path, tags, comment):
+        xmpmeta.write(path, tags, comment)
+        d = self.roll_data[path]
+        d['negative'] = xmpmeta.is_negative(tags)
+        d['orientation'] = xmpmeta.rotation(tags)
+        self.roll.update_image(path, *self.roll_item(path))
+        self.status(f"Saved tags and comment of {os.path.basename(path)}")
 
     def log_event(self, **fields):
         '''Append one json line to the capture log, flushed right away so that
@@ -557,6 +773,7 @@ class GTKApp:
         ("r", "Rotate the image"),
         ("n", "Toggle negative / positive"),
         ("d", "Browse, create and pick the film directory that captures go to"),
+        ("D (shift+d)", "Open the current directory in darktable"),
         ("i", "Edit the info (title, film stock, notes) of the current directory"),
         ("1", "Reset the frame and capture index to 1"),
         ("Esc", "Quit"),
@@ -607,6 +824,8 @@ class GTKApp:
                 (f"Pos: {self.zoom_pos[0]},{self.zoom_pos[1]}  |  "
                  if self.magnification > 1 else "") +
                 f"Rotation: {self.orientation * 90}\u00b0  |  "
+                + (f"View: {self.view_size[0]} \u00d7 {self.view_size[1]} px  |  "
+                   if self.view_size else "") +
                 f"Next: capture {self.capture_id:03d}, frame {self.frame_id:03d}")
         GLib.idle_add(lambda: self.state_label.set_text(text) or False)
         GLib.idle_add(self.controls.sync)
@@ -667,6 +886,8 @@ class GTKApp:
             self.rotate()
         elif key == Gdk.KEY_n:
             self.toggle_negative()
+        elif key == Gdk.KEY_D:
+            self.open_directory_in_darktable()
         elif key == Gdk.KEY_d:
             self.show_directories()
         elif key == Gdk.KEY_i:
@@ -784,6 +1005,10 @@ class GTKApp:
 
     def show_pixbuf(self, pixbuf):
         self.last_pixbuf = pixbuf
+        size = (pixbuf.get_width(), pixbuf.get_height())
+        if size != self.view_size:
+            self.view_size = size
+            self.update_state()
         self.giv.set_image(pixbuf)
         return False
 
@@ -859,7 +1084,21 @@ if __name__ == "__main__":
                         dest='do_nv2',
                         action='store_true',
                         help='with --hdmi: the dongle delivers NV12 instead of MJPEG')
+    parser.add_argument('-C', '--directory',
+                        help='the film directory to work in (default: the one used last time)')
+    parser.add_argument('--cwd', action='store_true',
+                        help='work in the current directory, not the one used last time')
     args = parser.parse_args()
+
+    # Captures go to the current directory. Start in the one of last time.
+    if args.directory:
+        os.chdir(args.directory)
+    elif not args.cwd:
+        last = filmdir.load_last_directory()
+        if last and os.path.abspath(last) != os.getcwd():
+            os.chdir(last)
+            print(f"Working in {last} (the directory of last time; --cwd to use "
+                  f"the current one)")
 
     # Create the GTK application
     app = GTKApp(

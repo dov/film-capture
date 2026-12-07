@@ -51,7 +51,22 @@ and description); the image file itself is never written to. The tag `negative`
 marks a negative, and is added automatically when you capture with `n` on. Likewise
 `rot90`, `rot180` or `rot270` records that the picture was rotated (counter clockwise)
 with `r` at capture; the roll shows it rotated again at startup.
-Editing these tags in the dialog changes the roll thumbnail. No other program (including
+Editing these tags in the dialog changes the roll thumbnail.
+The rotation is also written into the sidecar as darktable's own `flip` edit, so
+darktable shows the image turned the same way (a rotation tag edited in the dialog
+updates it too). darktable reads the sidecar when the image is imported; for an
+image that is already in its library use "history stack > load sidecar file" in the
+lighttable. A rotation that you did in darktable yourself is never reset by this
+program unless the image had a rotation tag.
+Pressing `D` first writes the rotation tags of all the sidecars in the directory into
+darktable's edit history (for captures made before, or sidecars that darktable
+rewrote), and then opens darktable. darktable only reads a sidecar when it imports
+the image, and writes its own state back to it; so for an image that is already in
+its library, close darktable, press `D` here, and use "load sidecar file" on the
+image in the lighttable (or remove it from the library and import it again).
+The sidecar also gets history hashes that mark it as edited: otherwise darktable
+treats the rotation as an automatic default, and the lighttable thumbnail (the camera's
+embedded JPEG) stays unrotated, though the image is turned when opened. No other program (including
 the `gphoto2` command line) can use the camera while the program runs.
 
 # Menus and toolbar
@@ -61,6 +76,38 @@ actions (capture, autofocus, negative, rotate, magnify, exposure, film
 directories and info). Everything is also on the keyboard (F1 lists the keys), and
 the menu items show their key. Toggles in the menus and toolbar follow the state
 whichever way it is changed. The toolbar does not take the keyboard focus.
+
+# darktable, GIMP, Krita and delete
+
+`D` (shift+d, also Tools > Open directory in darktable and a toolbar button) opens
+the current directory in darktable. Right click an image in the roll for a menu:
+open (tags and comment), "Open with" a tool, and delete. Delete moves the capture,
+its sidecar, its `preview_NNN.jpg` and anything exported from it to the trash
+(if the disk has no trash it asks before deleting for good). Tools > Open last
+capture with does the same for the newest image in the roll.
+
+The tools are in `~/.config/film-capture/tools.json` (darktable, GIMP and Krita if
+installed, without a file). Each has a `source`: `raw` (the captured file),
+`preview` (the camera's full size JPEG embedded in the raw file, 6960x4640) or
+`export` (a 16 bit TIFF developed by `darktable-cli` with the sidecar's edits including the rotation,
+kept in `exports/` of the film directory, made again when the edits change).
+
+darktable 5.6 does not know the black level and white balance of the the camera, and develops its raw files white. So an image is developed from a temporary
+copy of its sidecar to which the missing basics are added (black level 512, the
+as-shot white balance, automatic exposure) unless the sidecar has its own edit of
+those modules; the real sidecar is not changed. The black level was found by
+comparing with the camera's JPEG, so colors can be slightly off.
+
+In the image window (double click in the roll) the radio buttons Embedded JPEG /
+Developed choose which picture is shown. Developing takes a couple of seconds, and
+the embedded JPEG is shown meanwhile. The developed picture is made without the
+rotation, which the window applies itself, and a negative is inverted by the program
+unless the sidecar has a negadoctor edit. GIMP and Krita use `export` by default. Example:
+
+```
+[{"name": "GIMP", "command": "gimp {file}", "source": "preview"},
+ {"name": "darktable", "command": "darktable {file}", "directory": "darktable {dir}", "source": "raw"}]
+```
 
 # Film directories
 
@@ -73,6 +120,9 @@ after the highest one in it. `i` edits the film info of the current directory
 (title, film stock, format, date, owner/source, notes), which is stored as
 `film.json` in it. A newly created directory opens the info window right away.
 Switching is refused while the camera is busy.
+The program starts in the directory that was in use last time (kept in
+`~/.config/film-capture/state.json`). `-C DIR` starts in another directory, and
+`--cwd` in the current one.
 
 `--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no
 magnification). The camera session is the same, but live view is never started.
