@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+######################################################################
+#  the camera control through python-gphoto2, with ONE
+#  session that is held open for the whole run.
+#
+#  Everything that touches the camera happens in a single thread
+#  (CameraSession). Other threads send it commands with submit().
+#  While the session is open no other process (e.g. the gphoto2
+#  command line) can use the camera.
+#
+#  What was found to work on this camera (libgphoto2 2.5.34.1 with the
+#  0xc1b6 patch, installed in /usr/local/lib64):
+#
+#   - Live view over USB is started by the first capture_preview().
+#     Unzoomed frames are 960x640, zoomed ones 1392x928.
+#   - eoszoom (PTP Zoom, 0x9158) gives the camera's live view
+#     magnification (1, 5, 10). It must not be sent within ~0.5 s of
+#     live view starting, or the camera answers Device Busy (0x2019).
+#   - eoszoomposition ("x,y") moves the magnified view, like the joystick
+#     on the camera. x,y is the top-left corner of the crop in SENSOR
+#     pixels (6960x4640 on the the camera), so it ranges over
+#     0..5568, 0..3712 for the 1392x928 crop. The camera clamps
+#     values outside that. (Measured by locating the zoomed frame in the
+#     unzoomed one.)
+#   - A capture inside the live view session works, and the camera
+#     drops back to x1 afterwards, so the zoom is sent again.
+#   - Capture target must be the card. With sdram libgphoto2 spins in
+#     an unbounded wait loop and the camera may hang.
+#   - Live view over USB replaces the HDMI output of the camera.
+#     With live_view=False the session never starts live view, and the
+#     HDMI picture is left alone.
+######################################################################
+
+import os
+import queue
+import threading
+import time
+
+import gphoto2 as gp
+
+SENSOR_W, SENSOR_H = 6960, 4640          # the camera
+ZOOM_FACTOR = 5                          # what the camera shows above x1
+ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR     # 5568
+ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR     # 3712
+ZOOM_CENTER = (ZOOM_MAX_X // 2, ZOOM_MAX_Y // 2)
+LIVE_VIEW_SETTLE_S = 0.6     # min time from first frame to the zoom command
+AUTOFOCUS_WAIT_S = 5         # keep the session busy while the camera focuses
+
+
+class CameraError(Exception):
+    pass
+
+
+class CameraSession(threading.Thread):
+    def __init__(self, live_view=True, image_format='RAW',
+                 on_frame=None, on_ready=None):
+        '''live_view   : show the USB live view (calls on_frame(jpeg_bytes))
+        image_format: value for the camera's "imageformat", e.g. RAW
+        on_ready    : called once from the camera thread, with an error
+                      string if the camera could not be opened, else None'''
+        super().__init__(daemon=True, name='camera')
+        self.live_view = live_view
+        self.image_format = image_format
+        self.on_frame = on_frame
+        self.on_ready = on_ready
+        self.commands = queue.Queue()
+        self.cam = None
+        self.zoom = 1
+        self.zoom_pos = ZOOM_CENTER       # wanted position of the zoomed view
+        self._zoom_pos_applied = None
+        self._pos_lock = threading.Lock()
+        self.ev = None              # exposure compensation, e.g. "-0.3"
+        self.format = None          # the image format the camera reports
+        self.live_started = None    # time of the first live view frame
+        self._stopping = False
+        self._frame_errors = 0
+        self._last_drain = 0.0
+
+    # ---------------------------------------------------------------
+    # Interface for other threads
+    # ---------------------------------------------------------------
+    def submit(self, name, *args, done=None):
+        '''Run method _cmd_<name>(*args) in the camera thread.
+        done(result, exception) is called from the camera thread.'''
+        self.commands.put((name, args, done))
+
+    def move_zoom(self, x, y):
+        '''Set the position of the magnified view (top-left corner of the
+        crop, in sensor pixels). Does not block: the camera thread applies
+        the newest position between live view frames, so holding down a key
+        is fine. Returns the clamped position.'''
+        pos = (max(0, min(ZOOM_MAX_X, int(x))), max(0, min(ZOOM_MAX_Y, int(y))))
+        with self._pos_lock:
+            self.zoom_pos = pos
+        return pos
+
+    def stop(self, timeout=15):
+        '''Ask the thread to finish, which closes the camera session
+        (which also ends live view).'''
+        self._stopping = True
+        if self.is_alive():
+            self.join(timeout)
+
+    # ---------------------------------------------------------------
+    # Thread
+    # ---------------------------------------------------------------
+    def run(self):
+        try:
+            self._open()
+        except Exception as e:
+            self._close()
+            if self.on_ready:
+                self.on_ready(f'{e}')
+            return
+        if self.on_ready:
+            self.on_ready(None)
+        try:
+            self._loop()
+        finally:
+            self._close()
+
+    def _open(self):
+        try:
+            self.cam = gp.Camera()
+            self.cam.init()
+        except gp.GPhoto2Error as e:
+            self.cam = None
+            raise CameraError(f'Cannot open the camera: {e}')
+        # Without this libgphoto2 may wait forever for the picture
+        if self._get('capturetarget') != 'Memory card':
+            self._set('capturetarget', 'Memory card')
+        self._set_image_format()
+        try:
+            self.ev = self._get('exposurecompensation')
+        except CameraError:
+            self.ev = None
+
+    def _set_image_format(self):
+        last = None
+        for name in ('imageformat', 'imageformatsd'):
+            try:
+                self._set(name, self.image_format)
+                self.format = self._get(name)
+                if self.format == self.image_format:
+                    return
+            except CameraError as e:
+                last = e
+        raise CameraError(f'Could not set the image format to '
+                          f'{self.image_format} (it is {self.format}). {last or ""}')
+
+    def _close(self):
+        if self.cam is not None:
+            try:
+                self.cam.exit()
+            except gp.GPhoto2Error:
+                pass
+            self.cam = None
+
+    def _loop(self):
+        while not self._stopping:
+            try:
+                name, args, done = self.commands.get_nowait()
+            except queue.Empty:
+                self._idle()
+                continue
+            result, error = None, None
+            try:
+                result = getattr(self, '_cmd_' + name)(*args)
+            except Exception as e:     # reported to the caller, not fatal
+                error = e
+            if done:
+                done(result, error)
+
+    def _idle(self):
+        '''One step when there is nothing to do: a live view frame, or
+        a short sleep. Events are drained regularly in both cases.'''
+        self._apply_zoom_pos()
+        self._pump(0.05)
+
+    def _apply_zoom_pos(self, force=False):
+        '''Send the wanted zoom position to the camera if it changed.'''
+        if not self.live_view or self.zoom == 1:
+            return
+        with self._pos_lock:
+            pos = self.zoom_pos
+        if pos == self._zoom_pos_applied and not force:
+            return
+        try:
+            self._set('eoszoomposition', f'{pos[0]},{pos[1]}')
+        except CameraError:
+            pass                      # don't retry in a tight loop
+        self._zoom_pos_applied = pos
+
+    def _pump(self, idle_s):
+        if self.live_view:
+            self._frame()
+        else:
+            time.sleep(idle_s)
+        now = time.time()
+        if now - self._last_drain > 0.5:
+            self._drain(0)
+            self._last_drain = now
+
+    def _frame(self):
+        try:
+            f = self.cam.capture_preview()
+            data = bytes(f.get_data_and_size())
+        except gp.GPhoto2Error:
+            # Busy etc. while the camera is doing something else
+            self._frame_errors += 1
+            time.sleep(0.1)
+            return
+        # Live view sends empty frames for the first calls, and some junk
+        # while the camera is busy. Skip anything that is not a JPEG.
+        if not data.startswith(b'\xff\xd8'):
+            self._frame_errors += 1
+            time.sleep(0.05)
+            return
+        self._frame_errors = 0
+        if self.live_started is None:
+            self.live_started = time.time()
+        if self.on_frame:
+            try:
+                self.on_frame(data)
+            except Exception:
+                pass        # a bad frame must never stop the camera thread
+
+    def _drain(self, timeout_ms):
+        '''Read pending camera events. libgphoto2 expects them to be read,
+        and the camera may answer BUSY to the next command otherwise.'''
+        for _ in range(500):
+            try:
+                ev_type, _data = self.cam.wait_for_event(timeout_ms)
+            except gp.GPhoto2Error:
+                return
+            if ev_type == gp.GP_EVENT_TIMEOUT:
+                return
+
+    # ---------------------------------------------------------------
+    # Config helpers
+    # ---------------------------------------------------------------
+    def _get(self, name):
+        try:
+            return self.cam.get_single_config(name).get_value()
+        except gp.GPhoto2Error as e:
+            raise CameraError(f'Cannot read {name}: {e}')
+
+    def _set(self, name, value):
+        try:
+            w = self.cam.get_single_config(name)
+            w.set_value(value)
+            self.cam.set_single_config(name, w)
+        except (gp.GPhoto2Error, TypeError) as e:
+            raise CameraError(f'Cannot set {name}={value}: {e}')
+
+    # ---------------------------------------------------------------
+    # Commands (run in the camera thread)
+    # ---------------------------------------------------------------
+    def _cmd_set_zoom(self, level):
+        '''Live view magnification: 1, 5 or 10.'''
+        if not self.live_view:
+            raise CameraError('Magnification needs the USB live view')
+        # Zoom right after live view started gets Device Busy
+        if self.live_started is not None:
+            wait = self.live_started + LIVE_VIEW_SETTLE_S - time.time()
+            if wait > 0:
+                time.sleep(wait)
+        self._set('eoszoom', str(level))
+        self.zoom = level
+        self._apply_zoom_pos(force=True)
+        return level
+
+    def _cmd_step_ev(self, delta):
+        '''Move the exposure compensation by delta steps (1/3 EV).
+        Returns the new value, e.g. "-0.3".'''
+        try:
+            w = self.cam.get_single_config('exposurecompensation')
+            cur = w.get_value()
+            choices = [w.get_choice(i) for i in range(w.count_choices())]
+        except gp.GPhoto2Error as e:
+            raise CameraError(f'Cannot read the exposure compensation: {e}')
+        if cur not in choices:
+            raise CameraError(f'Unexpected exposure compensation {cur!r}')
+        new = choices[max(0, min(len(choices) - 1, choices.index(cur) + delta))]
+        if new != cur:
+            self._set('exposurecompensation', new)
+        self.ev = new
+        return new
+
+    def _cmd_autofocus(self):
+        '''Autofocus once. The session stays open, which autofocus needs.'''
+        self._set('autofocusdrive', 1)
+        t0 = time.time()
+        while time.time() - t0 < AUTOFOCUS_WAIT_S:
+            self._pump(0.1)
+        try:
+            self._set('cancelautofocus', 1)
+        except CameraError:
+            pass
+
+    def _cmd_capture(self, stem, autofocus=False):
+        '''Take a picture, download it to <stem>.<extension of the camera
+        file> and delete it from the card.
+
+        Returns (local_path, camera_path).'''
+        try:
+            if autofocus:
+                self._cmd_autofocus()
+            try:
+                path = self.cam.capture(gp.GP_CAPTURE_IMAGE)
+            except gp.GPhoto2Error as e:
+                raise CameraError(f'Capture failed: {e}')
+            camera_path = f'{path.folder}/{path.name}'
+            local = stem + os.path.splitext(path.name)[1]
+            try:
+                f = self.cam.file_get(path.folder, path.name,
+                                      gp.GP_FILE_TYPE_NORMAL)
+                f.save(local)
+            except gp.GPhoto2Error as e:
+                raise CameraError(f'Download of {camera_path} failed '
+                                  f'(it is still on the card): {e}')
+            try:
+                self.cam.file_delete(path.folder, path.name)
+            except gp.GPhoto2Error as e:
+                raise CameraError(f'Saved {local}, but could not delete '
+                                  f'{camera_path} from the card: {e}')
+            return local, camera_path
+        finally:
+            # The camera keeps working for a while after the exposure
+            # (events), and drops back to x1.
+            self._drain(500)
+            if self.live_view and self.zoom != 1:
+                try:
+                    self._set('eoszoom', str(self.zoom))
+                    self._apply_zoom_pos(force=True)
+                except CameraError:
+                    self.zoom = 1
+
+
+if __name__ == '__main__':
+    # Simple test: open the camera, take a picture, close.
+    import argparse
+    parser = argparse.ArgumentParser(description='test the camera')
+    parser.add_argument('stem', nargs='?', default='capture_test')
+    parser.add_argument('--no-live-view', dest='live_view', action='store_false')
+    args = parser.parse_args()
+    frames = [0]
+    ready = threading.Event()
+    err = []
+    def _ready(e):
+        err.append(e)
+        ready.set()
+    s = CameraSession(live_view=args.live_view,
+                      on_frame=lambda d: frames.__setitem__(0, frames[0] + 1),
+                      on_ready=_ready)
+    s.start()
+    ready.wait(30)
+    if err[0]:
+        raise SystemExit(err[0])
+    print(f'image format: {s.format}, EV: {s.ev}')
+    time.sleep(1)
+    out = []
+    ev = threading.Event()
+    t0 = time.time()
+    s.submit('capture', args.stem, done=lambda r, e: (out.append((r, e)), ev.set()))
+    ev.wait(120)
+    print(out[0], f'{time.time() - t0:.1f} s, live view frames so far: {frames[0]}')
+    s.stop()

@@ -1,8 +1,12 @@
 #!/usr/bin/python
 
 ######################################################################
-#  A program that streams through hdmi and gstreamer, and
-#  captures throug gphoto2.
+#  A program for capturing film and slides.
+#
+#  The preview is the camera's live view over USB (default), through a
+#  session to the camera that is held open for the whole run, which is
+#  also used to capture RAW images. With --hdmi the preview instead
+#  comes from an HDMI capture dongle, through gstreamer.
 #
 #  2024-11-28 Thu
 #  Dov Grobgeld <dov.grobgeld@gmail.com>
@@ -10,10 +14,19 @@
 
 import gi
 import os
+import io
 import time
 from PIL import Image
 import numpy as np
 import argparse
+import threading
+import json
+import signal
+import datetime
+from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
+from navmap import NavMap
+
+CAPTURE_LOG = 'capture_log.jsonl'
 
 os.environ['GI_TYPELIB_PATH'] = '/home/dov/github/giv-widgets/'
 
@@ -21,37 +34,121 @@ gi.require_version('Giv', '1.0')
 gi.require_version('Gst', '1.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gst, GdkPixbuf, GLib, Giv, Gtk, Gdk
+from gi.repository import Gst, GdkPixbuf, GLib, Giv, Gtk, Gdk, Pango
+
+def find_video_device(name='USB Video'):
+    """Find the /dev/videoN capture node of the camera called `name`."""
+    import glob
+    for d in sorted(glob.glob('/sys/class/video4linux/video*'),
+                    key=lambda p: int(p.rsplit('video',1)[1])):
+        try:
+            dev_name = open(os.path.join(d, 'name')).read().strip()
+            idx = int(open(os.path.join(d, 'index')).read().strip())
+        except (OSError, ValueError):
+            continue
+        # index 0 is the capture node; higher ones are metadata nodes
+        if idx == 0 and dev_name.startswith(name):
+            return '/dev/' + os.path.basename(d)
+    raise RuntimeError(f"Video device '{name}' not found")
 
 class GTKApp:
+    # The camera's zoom command accepts 5 and 10, but ON THIS CAMERA BOTH GIVE
+    # THE SAME VIEW: a 1392x928 crop, which is 1:1 with the 6960x4640 sensor
+    # (6960 / 1392 = 5). So x10 is left out.
+    MAGNIFICATIONS = [1, 5]
+
     def __init__(self,
                  first_idx = 0,
-                 device='/dev/video3',
-                 do_nv2=False):
+                 hdmi=False,
+                 device=None,
+                 do_nv2=False,
+                 autofocus=False,
+                 image_format='RAW'):
+        self.hdmi = hdmi
+        self.autofocus = autofocus
+        self.magnification = 1
+        self.zoom_pos = ZOOM_CENTER   # top-left of the magnified view, sensor pixels
+        self.exposure_comp = None   # known when the camera is open
+        self.camera_busy = False    # a command is running in the camera thread
+        self.frame_lock = threading.Lock()
+        self.pending_pixbuf = None
+        self.thumb_raw = None       # small unmagnified frame, for the navigation map
+        self.thumb_cache = (None, None)
+        self.last_pixbuf = None     # the image that is shown
+        self.pipeline = None
+        self.help_window = None
+
         # Initialize GTK
         self.window = Gtk.Window()
         self.window.connect("destroy", Gtk.main_quit)
         self.window.set_default_size(800, 600)
         self.frame_id = 0
         self.capture_id = first_idx
-        self.device = device
-        self.do_nv2 = do_nv2
         self.orientation = 0
         self.negative = False
 
         # Create a GTK DrawingArea widget
         self.giv = Giv.ImageViewer.new_from_file('frame_0000.png')
 
-        self.window.add(self.giv)
+        # Layout: image viewer above a status bar
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.window.add(vbox)
+        vbox.pack_start(self.giv, True, True, 0)
+        sbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.statusbar = Gtk.Statusbar()
+        self.status_ctx = self.statusbar.get_context_id("film-capture")
+        self.state_label = Gtk.Label(xalign=0)
+        self.state_label.set_margin_start(12)
+        # Don't let a long state line make the window wider
+        self.state_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.state_label.set_margin_bottom(4)
+        # The navigation map is only shown while magnified. It makes the
+        # status bar twice as high.
+        self.navmap = NavMap(on_move=self.on_navmap_move)
+        self.navmap.set_no_show_all(True)
+        self.navmap.set_margin_start(6)
+        self.navmap.set_margin_top(3)
+        self.navmap.set_margin_bottom(3)
+        sbox.pack_start(self.navmap, False, False, 0)
+        # Two lines next to the map: the latest message, and the state
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        text_box.set_valign(Gtk.Align.CENTER)
+        text_box.pack_start(self.statusbar, False, False, 0)
+        text_box.pack_start(self.state_label, False, False, 0)
+        sbox.pack_start(text_box, True, True, 0)
+        vbox.pack_end(sbox, False, False, 0)
+        self.update_state()
 
-        # Initialize GStreamer
+        # Add a global keyboard handler on keypress event for the window
+        self.window.add_events(Gdk.EventMask.KEY_PRESS_MASK)
+        self.window.connect("key-press-event", self.on_key_press_event)
+
+        # Focus the window to receive keypress events
+        self.window.set_focus()
+
+        # Show the GTK window
+        self.window.show_all()
+
+        if self.hdmi:
+            self.start_hdmi(device or find_video_device('USB Video'), do_nv2)
+
+        # Open the camera in its own thread, which keeps the session
+        self.status("Opening the camera...")
+        self.session = CameraSession(live_view=not self.hdmi,
+                                     image_format=image_format,
+                                     on_frame=self.on_live_frame,
+                                     on_ready=self.on_camera_ready)
+        self.session.start()
+
+    def start_hdmi(self, device, do_nv2):
+        print(f"Using video device {device}")
         Gst.init(None)
 
         # Create GStreamer pipeline
-        if self.do_nv2:
-          gst_cmd = f'v4l2src device={self.device} ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink'
+        if do_nv2:
+          gst_cmd = f'v4l2src device={device} ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink'
         else:
-          gst_cmd = f"v4l2src device={self.device} ! jpegdec ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink"
+          gst_cmd = f"v4l2src device={device} ! jpegdec ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink"
         print(gst_cmd)
         self.pipeline = Gst.parse_launch(gst_cmd)
 
@@ -69,68 +166,317 @@ class GTKApp:
         # Start playing the pipeline
         self.pipeline.set_state(Gst.State.PLAYING)
 
-        # Add a global keyboard handler on keypress event for the window
-        self.window.add_events(Gdk.EventMask.KEY_PRESS_MASK)
-        self.window.connect("key-press-event", self.on_key_press_event)
-
-        # Focus the window to receive keypress events
-        self.window.set_focus()
-
-        # Show the GTK window
-        self.window.show_all()
-
-    def on_key_press_event(self, widget, event):
-        key = event.keyval
-        if key == Gdk.KEY_Escape:
+    def quit(self):
+        if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
-            Gtk.main_quit()
-        elif key == Gdk.KEY_space:
-            # Save the current frame to disk
-            print("Saving frame to disk...")
-            self.save_frame_to_disk()
-        elif key == Gdk.KEY_c:
-            # Capture a new frame
-            print("Capturing a new frame...")
-            self.capture_frame()
-        elif key == Gdk.KEY_r:
-            # Capture a new frame
-            print("Rotate image...")
-            self.orientation = (self.orientation + 1) % 4
-        elif key == Gdk.KEY_n:
-            # Capture a new frame
-            print("Inverting")
-            self.negative = not self.negative
-        elif key == Gdk.KEY_1:
-            # Reset index of image to 1
-            print("Setting index to 1")
-            self.frame_id = self.capture_id = 1
+        Gtk.main_quit()
 
-    def save_frame_to_disk(self):
-        # Get the current time in milliseconds
-        filename = f"frame_{self.frame_id:03d}.png"
-        self.frame_id += 1
-        self.last_pixbuf.savev(filename, "png", [], [])
-        print(f"Saved frame to {filename}")
+    # ------------------------------------------------------------------
+    #  Camera
+    # ------------------------------------------------------------------
+    def on_camera_ready(self, error):
+        # Called from the camera thread
+        def ready():
+            if error:
+                self.status(f"Camera error: {error}")
+            else:
+                self.exposure_comp = self.session.ev
+                self.update_state()
+                self.status(f"Camera ready, image format {self.session.format}")
+            return False
+        GLib.idle_add(ready)
+
+    def run_camera(self, name, *args, ok=None, fail=None):
+        '''Run a command in the camera thread. One at a time. ok(result) is
+        called in the GTK thread when it succeeded. Errors go to the status bar,
+        and to fail(error) if given.'''
+        if self.camera_busy:
+            self.status("Camera is busy, ignoring")
+            return False
+        if not self.session.is_alive():
+            self.status("The camera is not available")
+            return False
+        self.camera_busy = True
+
+        def finished(result, error):
+            def in_gtk():
+                self.camera_busy = False
+                if error:
+                    self.status(f"Camera error: {error}")
+                    if fail:
+                        fail(error)
+                elif ok:
+                    ok(result)
+                return False
+            GLib.idle_add(in_gtk)
+        self.session.submit(name, *args, done=finished)
+        return True
+
+    def on_live_frame(self, jpeg):
+        # Called from the camera thread with a live view frame
+        img = Image.open(io.BytesIO(jpeg)).convert('RGB')
+        if self.session.zoom == 1:
+            # The map shows the latest unmagnified picture
+            self.thumb_raw = np.asarray(img.resize((240, 160), Image.BILINEAR))
+        frame = np.asarray(img)
+        pixbuf = self.make_pixbuf(frame)
+        with self.frame_lock:
+            scheduled = self.pending_pixbuf is not None
+            self.pending_pixbuf = pixbuf      # only the newest frame is shown
+        if not scheduled:
+            GLib.idle_add(self.show_pending)
+
+    def show_pending(self):
+        with self.frame_lock:
+            pixbuf, self.pending_pixbuf = self.pending_pixbuf, None
+        if pixbuf:
+            self.show_pixbuf(pixbuf)
+        return False
+
+    def step_magnification(self):
+        if self.hdmi:
+            self.status("Magnification needs the USB live view (not with --hdmi)")
+            return
+        i = self.MAGNIFICATIONS.index(self.magnification)
+        new = self.MAGNIFICATIONS[(i + 1) % len(self.MAGNIFICATIONS)]
+        self.status(f"Setting magnification x{new}...")
+        self.session.move_zoom(*self.zoom_pos)
+
+        def done(_):
+            self.magnification = new
+            self.update_state()
+            self.status(f"Magnification: x{new}")
+        self.run_camera('set_zoom', new, ok=done)
+
+    # Screen directions of the arrow keys
+    ARROWS = {Gdk.KEY_Left: (-1, 0), Gdk.KEY_Right: (1, 0),
+              Gdk.KEY_Up: (0, -1), Gdk.KEY_Down: (0, 1),
+              Gdk.KEY_KP_Left: (-1, 0), Gdk.KEY_KP_Right: (1, 0),
+              Gdk.KEY_KP_Up: (0, -1), Gdk.KEY_KP_Down: (0, 1)}
+
+    def pan(self, sdx, sdy, big=False):
+        '''Move the magnified view one step in the given SCREEN direction.
+        A step is 1/4 of the view (a whole view with Shift).'''
+        # The image on the screen may be rotated; convert to camera directions
+        dx, dy = [(sdx, sdy), (-sdy, sdx), (-sdx, -sdy), (sdy, -sdx)][self.orientation]
+        frac = 1 if big else 0.25
+        self.move_view_to(self.zoom_pos[0] + int(dx * frac * (ZOOM_MAX_X + 1) / 4),
+                          self.zoom_pos[1] + int(dy * frac * (ZOOM_MAX_Y + 1) / 4))
+
+    def move_view_to(self, x, y):
+        self.zoom_pos = self.session.move_zoom(x, y)
+        self.status(f"Magnified view position: {self.zoom_pos[0]}, {self.zoom_pos[1]} "
+                    f"(of {ZOOM_MAX_X}, {ZOOM_MAX_Y})")
+
+    def change_exposure(self, delta):
+        self.status(f"Exposure compensation {'+' if delta > 0 else '-'}...")
+
+        def done(value):
+            self.exposure_comp = value
+            self.update_state()
+            self.status(f"Exposure compensation: {value} EV")
+        self.run_camera('step_ev', delta, ok=done)
+
+    def autofocus_frame(self):
+        self.status("Autofocusing...")
+        self.run_camera('autofocus', ok=lambda _: self.status("Autofocus done"))
 
     def capture_frame(self):
-        # Use gphoto2 to capture a frame
-        filename = f"capture_{self.capture_id:03d}.CR3"
+        if self.camera_busy:
+            self.status("Camera is busy, ignoring")
+            return
+        if self.last_pixbuf is None:
+            self.status("No image yet")
+            return
+        stem = f"capture_{self.capture_id:03d}"
         preview_filename = f"preview_{self.capture_id:03d}.jpg"
         self.capture_id += 1
         self.last_pixbuf.savev(preview_filename, "jpeg", [], [])
-        os.system(f"gphoto2 --force-overwrite --capture-image-and-download --filename {filename}")
+        self.update_state()
+        self.status(f"Capturing {stem}...")
+        # A "start" line is written first. If the camera takes the picture but
+        # something fails afterwards, the start line without a matching "done"
+        # line shows that.
+        self.log_event(event='start', preview=preview_filename, target_stem=stem)
+        t0 = time.time()
 
+        def done(result):
+            local, camera_path = result
+            self.log_event(event='done', preview=preview_filename,
+                           target=str(local), camera_path=camera_path,
+                           downloaded=True)
+            self.status(f"Captured {camera_path} -> {local} "
+                        f"({time.time() - t0:.1f} s)")
+        def fail(error):
+            self.log_event(event='error', preview=preview_filename,
+                           error=str(error))
+        self.run_camera('capture', stem, self.autofocus, ok=done, fail=fail)
+
+    def log_event(self, **fields):
+        '''Append one json line to the capture log, flushed right away so that
+        a crash during a scan does not lose earlier entries.'''
+        fields = {'time': datetime.datetime.now().isoformat(timespec='seconds'),
+                  **fields}
+        with open(CAPTURE_LOG, 'a') as f:
+            f.write(json.dumps(fields) + '\n')
+
+    # ------------------------------------------------------------------
+    #  Help and key handling
+    # ------------------------------------------------------------------
+    SHORTCUTS = [
+        ("F1", "Show this help"),
+        ("Space", "Save the current frame as PNG (frame_NNN.png)"),
+        ("a", "Toggle autofocus before every capture"),
+        ("F (shift+f)", "Autofocus once"),
+        ("+ / -", "Exposure compensation up / down (also on the numeric keypad)"),
+        ("m", "Toggle live view magnification x1 / x5 (x5 = 1:1 sensor pixels)"),
+        ("Arrow keys", "Move the magnified view (with Shift: bigger steps)"),
+        ("Home", "Center the magnified view"),
+        ("Mouse", "Drag the yellow square in the status bar to move the magnified view"),
+        ("c", "Capture a photo (capture_NNN.<camera extension> + preview)"),
+        ("r", "Rotate the image"),
+        ("n", "Toggle negative / positive"),
+        ("1", "Reset the frame and capture index to 1"),
+        ("Esc", "Quit"),
+    ]
+
+    def show_help(self):
+        # Non-modal: toggle a small window that doesn't take the keyboard.
+        if getattr(self, 'help_window', None):
+            self.help_window.destroy()
+            return
+        win = Gtk.Window(title="Keyboard shortcuts")
+        win.set_transient_for(self.window)
+        win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        win.set_accept_focus(False)   # keep keyboard focus in the main window
+        win.set_focus_on_map(False)
+        win.set_border_width(12)
+        grid = Gtk.Grid(column_spacing=20, row_spacing=6)
+        for i, (k, desc) in enumerate(self.SHORTCUTS):
+            kl = Gtk.Label(xalign=0)
+            kl.set_markup(f"<b>{GLib.markup_escape_text(k)}</b>")
+            dl = Gtk.Label(label=desc, xalign=0)
+            grid.attach(kl, 0, i, 1, 1)
+            grid.attach(dl, 1, i, 1, 1)
+        win.add(grid)
+        # If the window manager gives it focus anyway, pass keys on.
+        win.connect("key-press-event", self.on_key_press_event)
+        win.connect("destroy", lambda w: setattr(self, 'help_window', None))
+        self.help_window = win
+        win.show_all()
+
+    def status(self, msg):
+        '''Show msg in the status bar (and on stdout). Safe from any thread.'''
+        print(msg)
+        def show():
+            self.statusbar.pop(self.status_ctx)
+            self.statusbar.push(self.status_ctx, msg)
+            return False
+        GLib.idle_add(show)
+
+    def update_state(self):
+        '''Show the toggles and counters in the right part of the status bar.'''
+        text = (f"{'HDMI' if self.hdmi else 'Live view'}  |  "
+                f"AF: {'on' if self.autofocus else 'off'}  |  "
+                f"Negative: {'on' if self.negative else 'off'}  |  "
+                f"EV: {'?' if self.exposure_comp is None else self.exposure_comp}  |  "
+                + ("" if self.hdmi else f"Mag: x{self.magnification}  |  ") +
+                (f"Pos: {self.zoom_pos[0]},{self.zoom_pos[1]}  |  "
+                 if self.magnification > 1 else "") +
+                f"Rotation: {self.orientation * 90}\u00b0  |  "
+                f"Next: capture {self.capture_id:03d}, frame {self.frame_id:03d}")
+        GLib.idle_add(lambda: self.state_label.set_text(text) or False)
+        GLib.idle_add(self.refresh_navmap)
+
+    def refresh_navmap(self):
+        show = not self.hdmi and self.magnification > 1
+        if not show:
+            self.navmap.hide()
+            return False
+        self.navmap.show()
+        thumb = None
+        if self.thumb_raw is not None:
+            key = (id(self.thumb_raw), self.negative, self.orientation)
+            if self.thumb_cache[0] != key:
+                self.thumb_cache = (key, self.make_pixbuf(self.thumb_raw))
+            thumb = self.thumb_cache[1]
+        self.navmap.set_state(self.zoom_pos, self.orientation, thumb)
+        return False
+
+    def on_navmap_move(self, x, y):
+        self.move_view_to(x, y)
+        self.update_state()
+
+    def on_key_press_event(self, widget, event):
+        key = event.keyval
+        handled = True
+        if key == Gdk.KEY_F1:
+            self.show_help()
+            self.status("Help shown (F1 to hide)" if self.help_window
+                        else "Help hidden")
+        elif key == Gdk.KEY_Escape:
+            self.quit()
+        elif key == Gdk.KEY_space:
+            self.save_frame_to_disk()
+        elif key == Gdk.KEY_c:
+            self.capture_frame()
+        elif key == Gdk.KEY_a:
+            self.autofocus = not self.autofocus
+            self.status(f"Autofocus before capture: {'on' if self.autofocus else 'off'}")
+        elif key == Gdk.KEY_F:
+            self.autofocus_frame()
+        elif key in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.change_exposure(+1)
+        elif key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.change_exposure(-1)
+        elif key == Gdk.KEY_m:
+            self.step_magnification()
+        elif key in self.ARROWS or key == Gdk.KEY_Home:
+            # Only when magnified; otherwise the arrows go to the viewer
+            handled = self.magnification > 1 and not self.hdmi
+            if handled:
+                if key == Gdk.KEY_Home:
+                    self.move_view_to(*ZOOM_CENTER)
+                else:
+                    self.pan(*self.ARROWS[key],
+                             big=bool(event.state & Gdk.ModifierType.SHIFT_MASK))
+        elif key == Gdk.KEY_r:
+            self.orientation = (self.orientation + 1) % 4
+            self.status(f"Rotation: {self.orientation * 90} degrees")
+        elif key == Gdk.KEY_n:
+            self.negative = not self.negative
+            self.status(f"Negative: {'on' if self.negative else 'off'}")
+        elif key == Gdk.KEY_1:
+            self.frame_id = self.capture_id = 1
+            self.status("Index reset to 1")
+        else:
+            handled = False
+        self.update_state()
+        # Returning True stops the event here, so the focused giv widget
+        # never sees keys that the application has handled.
+        return handled
+
+    def save_frame_to_disk(self):
+        if self.last_pixbuf is None:
+            self.status("No image yet")
+            return
+        filename = f"frame_{self.frame_id:03d}.png"
+        self.frame_id += 1
+        self.last_pixbuf.savev(filename, "png", [], [])
+        self.status(f"Saved frame to {filename}")
+
+    # ------------------------------------------------------------------
+    #  HDMI preview (gstreamer)
+    # ------------------------------------------------------------------
     def on_message(self, bus, message):
         t = message.type
         if t == Gst.MessageType.EOS:
             print("End-of-stream")
-            self.pipeline.set_state(Gst.State.NULL)
-            Gtk.main_quit()
+            self.quit()
         elif t == Gst.MessageType.ERROR:
             err, debug = message.parse_error()
             print(f"Error: {err}, {debug}")
-            self.pipeline.set_state(Gst.State.NULL)
-            Gtk.main_quit()
+            self.quit()
 
     def convert_negative_to_positive(self, image):
         """
@@ -194,6 +540,24 @@ class GTKApp:
         return (image*255).astype(np.uint8)
       
 
+    def show_pixbuf(self, pixbuf):
+        self.last_pixbuf = pixbuf
+        self.giv.set_image(pixbuf)
+        return False
+
+    def make_pixbuf(self, frame_data):
+        '''Apply negative and rotation to an RGB uint8 array, and make a pixbuf.'''
+        if self.negative:
+            frame_data = self.convert_negative_to_positive(frame_data)
+        if self.orientation:
+            frame_data = np.rot90(frame_data, k=self.orientation)
+        height, width, _ = frame_data.shape
+        # Copy the pixels into a GLib.Bytes owned by the pixbuf. (new_from_data
+        # does not copy, and the temporary buffer would be freed -> segfault.)
+        data = GLib.Bytes.new(np.ascontiguousarray(frame_data).tobytes())
+        return GdkPixbuf.Pixbuf.new_from_bytes(
+            data, GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3)
+
     def on_new_sample(self, sink, data):
         sample = sink.emit("pull-sample")
         buf = sample.get_buffer()
@@ -201,60 +565,24 @@ class GTKApp:
         structure = caps.get_structure(0)
         width = structure.get_value("width")
         height = structure.get_value("height")
-    
+
         # Extract the frame data
         success, map_info = buf.map(Gst.MapFlags.READ)
         if not success:
             return Gst.FlowReturn.ERROR
-    
-        # Convert the frame data to a numpy array
-        frame_data = np.frombuffer(map_info.data, np.uint8).reshape((height, width, 3))
-        if self.negative:
-            frame_data = self.convert_negative_to_positive(frame_data)
-        # TBD allow rotation
-        if self.orientation == 1:
-            frame_data = np.rot90(frame_data, k=1)
-        elif self.orientation == 2:
-            frame_data = np.rot90(frame_data, k=2)
-        elif self.orientation == 3:
-            frame_data = np.rot90(frame_data, k=3)
-        height,width,_ = frame_data.shape
 
-        # Debugging: Check the first few pixels
-    #    print(f"First pixel values: {frame_data[0, 0]}")
+        frame_data = np.frombuffer(map_info.data, np.uint8).reshape((height, width, 3))
+        # Skip bad frames, which have (7,7,7) pixels at the start of the first
+        # column (checked on the raw frame, before negative and rotation).
         if all(tuple(frame_data[i,0])!=(7,7,7) for i in range(10)):
-    
-            # Create a GdkPixbuf from the frame data
-            pixbuf = GdkPixbuf.Pixbuf.new_from_data(
-                frame_data.tobytes(),
-                GdkPixbuf.Colorspace.RGB,
-                False,
-                8,
-                width,
-                height,
-                width * 3
-            )
-            self.last_pixbuf = pixbuf
-            self.giv.set_image(self.last_pixbuf)
+            # GTK must only be touched from the main thread.
+            GLib.idle_add(self.show_pixbuf, self.make_pixbuf(frame_data))
             time.sleep(1.0/15)
 
-    
-#            timestamp = int((time.time()-time0)*1000)
-#            filename = f"frame_{timestamp}.png"
-#            pixbuf.savev(filename, "png", [], [])
-#    
-#    #        # Create an Image from the numpy array
-#    #        image = Image.fromarray(frame_data, 'RGB')
-#    #    
-#    #        # Save the Image to disk
-#    #        image.save(filename)
-#    #        print(f"Saved frame to {filename}")
-        
-            buf.unmap(map_info)
-    
-            
+        buf.unmap(map_info)
+
         return Gst.FlowReturn.OK
-    
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='capture film')
     parser.add_argument('--idx',
@@ -262,24 +590,48 @@ if __name__ == "__main__":
                         action='store',
                         type=int,
                         default=1)
+    parser.add_argument('--hdmi',
+                        dest='hdmi',
+                        action='store_true',
+                        help="use the HDMI capture dongle for the preview instead of "
+                             "the camera's USB live view (no live view magnification)")
     parser.add_argument('-d','--device',
                         dest='device',
                         action='store',
                         type=str,
-                        default='/dev/video3')
+                        default=None,
+                        help="video device for --hdmi (default: auto-detect 'USB Video')")
+    parser.add_argument('--autofocus',
+                        dest='autofocus',
+                        action='store_true',
+                        help='autofocus before every capture (a toggles it, F focuses once)')
+    parser.add_argument('--image-format',
+                        dest='image_format',
+                        default='RAW',
+                        help="image format requested from the camera at startup "
+                             "(default: RAW; e.g. cRAW, 'RAW + L', L)")
     parser.add_argument('--nv2',
                         dest='do_nv2',
                         action='store_true',
-                        )
+                        help='with --hdmi: the dongle delivers NV12 instead of MJPEG')
     args = parser.parse_args()
-    
+
     # Create the GTK application
     app = GTKApp(
       first_idx = args.first_idx,
+      hdmi = args.hdmi,
       device = args.device,
-      do_nv2 = args.do_nv2
+      do_nv2 = args.do_nv2,
+      autofocus = args.autofocus,
+      image_format = args.image_format
     )
 
-    # Run the GTK main loop
-    Gtk.main()
+    # Ctrl-C quits cleanly, so that the camera session gets closed
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit)
 
+    # Run the GTK main loop
+    try:
+        Gtk.main()
+    finally:
+        # Close the camera session, which also ends the camera's live view
+        app.session.stop()

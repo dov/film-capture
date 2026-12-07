@@ -10,6 +10,43 @@ A project for capturing film and slides.
 - capture RAW through gphoto
 - develop by darktable
 
+# Running
+
+Use the wrapper script:
+
+```
+./run-film-capture.sh [film-capture.py options]
+```
+
+It sets `GI_TYPELIB_PATH` and `LD_LIBRARY_PATH` so Python can find the Giv
+typelib and `libgiv.so` (default `/home/dov/github/giv-widgets`), then runs
+`film-capture.py`. Without them, `film-capture.py` fails with
+`Failed to load shared library 'libgiv.so'`. To use a different Giv build:
+
+```
+GIV_DIR=/other/path ./run-film-capture.sh
+```
+
+# Preview and capture
+
+By default the preview is the camera's own live view over USB, and the program
+holds one python-gphoto2 session to the camera for the whole run, which is also
+used for capture, autofocus and exposure compensation. At startup the camera is
+asked to shoot RAW (`--image-format` changes that). Live view magnification
+(`m`: x1 / x5) is a real crop of the sensor: at x5 it is 1:1 with the sensor
+pixels (1392 of 6960). The camera also accepts x10 over USB, but shows the same
+view as x5.
+While magnified, a small map in the status bar shows the whole picture (as it was
+at x1) with a yellow square for the current view. Drag the square, or click
+elsewhere on the map, to move the view; the arrow keys and Home do the same. No other program (including
+the `gphoto2` command line) can use the camera while the program runs.
+
+`--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no
+magnification). The camera session is the same, but live view is never started.
+
+Unzoomed USB live view frames are only 960x640 (zoomed: 1392x928). The camera
+does that for every program, including EOS Utility.
+
 # Subgoals
 
 - "Remotely" run darktable
