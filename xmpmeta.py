@@ -207,10 +207,16 @@ def set_darktable_rotation(sidecar, k, old_k=0):
         raise MetaError(f'Cannot read {sidecar} to set the darktable rotation: {e}')
     if not _apply_rotation(ET, root, k):
         return
+    _write_tree(sidecar, text, ET, root)
+
+
+def _write_tree(sidecar, old_text, ET, root):
+    '''Write the edited XML tree as the sidecar, with the xml declaration and
+    the xpacket wrapper that the old text had.'''
     ET.indent(root, space=' ')
     body = ET.tostring(root, encoding='unicode')
-    head = re.match(r'\s*(<\?xml[^>]*\?>)?\s*(<\?xpacket[^>]*\?>)?', text)
-    tail = re.search(r'(<\?xpacket end[^>]*\?>)\s*$', text)
+    head = re.match(r'\s*(<\?xml[^>]*\?>)?\s*(<\?xpacket[^>]*\?>)?', old_text)
+    tail = re.search(r'(<\?xpacket end[^>]*\?>)\s*$', old_text)
     out = (head.group(1) or '<?xml version="1.0" encoding="UTF-8"?>') + '\n'
     out += (head.group(2) + '\n' if head.group(2) else '') + body + '\n'
     out += (tail.group(1) + '\n' if tail else '')
@@ -357,6 +363,17 @@ def development_sidecar(text, modules, flip=None):
     quarter turns. Used for a temporary copy: the real sidecar is not
     changed.'''
     ET, root = _parse(text or TEMPLATE)
+    _add_modules(ET, root, modules)
+    if flip is not None:
+        _apply_rotation(ET, root, flip % 4)
+    return ET.tostring(root, encoding='unicode')
+
+
+def _add_modules(ET, root, modules):
+    '''Add the modules (operation, modversion, params) that the history of the
+    parsed sidecar has no edit of, and make the history_end include them.
+    Returns the Description that holds the history, and True if anything
+    was added.'''
     rdf = root.find(_RDF + 'RDF')
     descriptions = rdf.findall(_RDF + 'Description')
     holder = next((d for d in descriptions if d.find(_DT + 'history') is not None), None)
@@ -374,38 +391,170 @@ def development_sidecar(text, modules, flip=None):
         seq = ET.SubElement(history, _RDF + 'Seq')
     present = {_get(li, 'operation') for li in seq.findall(_RDF + 'li')}
     num = max([int(_get(li, 'num') or 0) for li in seq.findall(_RDF + 'li')] + [-1]) + 1
+    added = False
     for operation, modversion, params in modules:
         if operation not in present:
             seq.append(_new_entry(ET, num, operation, modversion, params))
             num += 1
-    if flip is not None:
-        _apply_rotation(ET, root, flip % 4)
+            added = True
     end_holder = next((d for d in rdf.findall(_RDF + 'Description')
                        if _get(d, 'history_end') is not None), holder)
     _put(end_holder, 'history_end', num)
-    return ET.tostring(root, encoding='unicode')
+    return holder, added
+
+
+# darktable 5.6 does not know the black level and the white balance of the
+# the camera, and develops its raw files white (the black frame of
+# a slide comes out white too). Without edits of these modules in the
+# sidecar, they are added to the temporary sidecar that an image is
+# developed with. The black level (512 of 14 bits) was found by comparing the
+# colors with those of the JPEG that the camera makes; the active area
+# (72, 38) is from darktable's own history of such a file.
+def _rawprepare(left, top, black, white):
+    return ('rawprepare', 2, (struct.pack('<iiii', left, top, 0, 0) +
+                              struct.pack('<HHHHH', black, black, black, black, white) +
+                              bytes(6)).hex())
+
+
+RAWPREPARE = {
+    'the camera': _rawprepare(72, 38, 512, 16383),
+}
+# exposure in the automatic mode, which puts the brightest 1 % of the picture
+# at -1 EV (mode 1, black -0.000244, exposure (computed), percentile 99,
+# target level -1 EV, compensate the exposure bias)
+AUTO_EXPOSURE = ('exposure', 6, struct.pack('<i', 1).hex() + '000080b9' +
+                 struct.pack('<fff', 0.0, 99.0, -1.0).hex() + struct.pack('<i', 1).hex())
+
+
+def baseline_modules(path):
+    '''Edits that darktable needs for a raw file to come out right, if the
+    history has none of them: (operation, modversion, params) list.'''
+    modules = []
+    try:
+        r = subprocess.run(['exiftool', '-j', '-Model', '-WB_RGGBLevelsAsShot', path],
+                           capture_output=True, timeout=30)
+        info = json.loads(r.stdout.decode('utf-8', 'replace'))[0]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        info = {}
+    if info.get('Model') in RAWPREPARE:
+        modules.append(RAWPREPARE[info['Model']])
+    try:
+        red, g1, g2, blue = [int(v) for v in str(info['WB_RGGBLevelsAsShot']).split()]
+        g = (g1 + g2) / 2
+        params = struct.pack('<ffffi', red / g, 1.0, blue / g, 1.0, 0).hex()
+        modules.append(('temperature', 4, params))
+    except (KeyError, ValueError):
+        pass
+    modules.append(AUTO_EXPOSURE)
+    return modules
+
+
+RAW_EXTENSIONS = ('.cr3', '.cr2')
+
+
+def ensure_baseline(sidecar, path):
+    '''darktable 5.6 develops the raw files of the the camera
+    white (see baseline_modules()), so a sidecar that holds no edits (nothing
+    but our rotation) gets the basic edits that make it come out right. A
+    sidecar with other edits (the user's own) is left as it is. Returns True
+    if the sidecar was changed.'''
+    with open(sidecar, encoding='utf-8') as f:
+        text = f.read()
+    ET, root = _parse(text)
+    if any(i['operation'] != 'flip' for i in _history_items(root)):
+        return False
+    modules = baseline_modules(path)
+    holder, added = _add_modules(ET, root, modules)
+    if not added:
+        return False
+    rdf = root.find(_RDF + 'RDF')
+    _mark_altered(rdf, holder, 'baseline')
+    _write_tree(sidecar, text, ET, root)
+    return True
+
+
+STANDARD_MODULES = {'flip', 'rawprepare', 'temperature', 'exposure'}
+
+
+def has_own_edits(path):
+    '''True if the sidecar of a raw file has darktable edits other than the
+    standard development and the rotation (so redeveloping would lose them).'''
+    try:
+        with open(sidecar_path(path), encoding='utf-8') as f:
+            return bool(history_modules(f.read()) - STANDARD_MODULES)
+    except OSError:
+        return False
+
+
+def _remove(node, name):
+    node.attrib.pop(_DT + name, None)
+    for child in node.findall(_DT + name):
+        node.remove(child)
+
+
+def redevelop_sidecar(path, k):
+    '''Start the darktable edits of a raw file again from the standard
+    development (baseline_modules()) and its rotation k, whatever the history
+    in its sidecar was (e.g. the white default that darktable puts there
+    itself). The old sidecar is kept as <sidecar>.bak. The tags and the
+    comment are not touched.'''
+    import shutil
+    sidecar = sidecar_path(path)
+    if os.path.exists(sidecar):
+        shutil.copy2(sidecar, sidecar + '.bak')
+        with open(sidecar, encoding='utf-8') as f:
+            text = f.read()
+    else:
+        text = TEMPLATE
+    ET, root = _parse(text)
+    rdf = root.find(_RDF + 'RDF')
+    for d in rdf.findall(_RDF + 'Description'):
+        hist = d.find(_DT + 'history')
+        if hist is not None:
+            seq = hist.find(_RDF + 'Seq')
+            if seq is not None:
+                for li in list(seq):
+                    seq.remove(li)
+        for name in ('history_basic_hash', 'history_auto_hash', 'history_current_hash'):
+            _remove(d, name)
+        if _get(d, 'history_end') is not None:
+            _put(d, 'history_end', 0)
+        if _get(d, 'auto_presets_applied') is not None:
+            _put(d, 'auto_presets_applied', 0)
+    holder, _ = _add_modules(ET, root, baseline_modules(path))
+    if k % 4:
+        _apply_rotation(ET, root, k % 4)
+    _mark_altered(rdf, holder, 'baseline')
+    _write_tree(sidecar, text, ET, root)
 
 
 def sync_directory(directory):
-    '''Write the rotation tags of all the captures in a directory into the
-    darktable edit history of their sidecars (for captures made before that
-    was done, and sidecars that darktable rewrote). Returns how many
-    sidecars were changed.'''
+    '''Make the sidecars of the raw files of a directory right for darktable:
+    the rotation tags as darktable edits (for captures made before that was
+    done, and sidecars that darktable rewrote), and the basic edits
+    (ensure_baseline). A raw file without a sidecar gets one. Returns how
+    many sidecars were changed or made.'''
     changed = 0
-    for name in os.listdir(directory):
-        if not name.lower().endswith('.xmp'):
+    for name in sorted(os.listdir(directory)):
+        if not name.lower().endswith(RAW_EXTENSIONS):
             continue
-        sidecar = os.path.join(directory, name)
+        path = os.path.join(directory, name)
+        sidecar = sidecar_path(path)
         try:
-            with open(sidecar, encoding='utf-8') as f:
-                text = f.read()
-            tags = re.findall(r'<rdf:li>([^<]*)</rdf:li>', text)
+            before = None
+            if os.path.exists(sidecar):
+                with open(sidecar, encoding='utf-8') as f:
+                    before = f.read()
+            else:
+                with open(sidecar, 'w', encoding='utf-8') as f:
+                    f.write(TEMPLATE)
+            tags = re.findall(r'<rdf:li>([^<]*)</rdf:li>', before or '')
             k = rotation(tags)
             if k:
-                before = text
                 set_darktable_rotation(sidecar, k, k)
-                with open(sidecar, encoding='utf-8') as f:
-                    changed += f.read() != before
+            ensure_baseline(sidecar, path)
+            with open(sidecar, encoding='utf-8') as f:
+                changed += f.read() != before
         except (OSError, MetaError, UnicodeDecodeError):
             continue
     return changed
@@ -413,11 +562,11 @@ def sync_directory(directory):
 
 def record_capture(path, negative, orientation=0):
     '''Called for a new capture: remember that it is a negative, and how it
-    was rotated.
+    was rotated, and prepare its sidecar for darktable.
 
     A sidecar that we made for an earlier picture with the same file name
     is stale, and is removed. One that is not ours (darktable's) is kept,
-    and only gets the tag. Nothing is written for an unrotated positive.'''
+    and only gets the tag.'''
     sidecar = sidecar_path(path)
     if os.path.exists(sidecar) and _is_ours(sidecar):
         os.remove(sidecar)
@@ -428,3 +577,8 @@ def record_capture(path, negative, orientation=0):
             new.append(NEGATIVE_TAG)
         if new != tags:
             write(path, new, comment)
+    if path.lower().endswith(RAW_EXTENSIONS):
+        if not os.path.exists(sidecar):
+            with open(sidecar, 'w', encoding='utf-8') as f:
+                f.write(TEMPLATE)
+        ensure_baseline(sidecar, path)

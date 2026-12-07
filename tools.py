@@ -138,50 +138,7 @@ def prepare(tool, path, rotation=0, status=lambda m: None):
 
 DEVELOP_VERSION = 3          # change when the way of developing changes (the cache is stale)
 
-# darktable 5.6 does not know the black level and the white balance of the
-# the camera, and develops its raw files white (the black frame of
-# a slide comes out white too). Without edits of these modules in the
-# sidecar, they are added to the temporary sidecar that an image is
-# developed with. The black level (512 of 14 bits) was found by comparing the
-# colors with those of the JPEG that the camera makes; the active area
-# (72, 38) is from darktable's own history of such a file.
-def _rawprepare(left, top, black, white):
-    return ('rawprepare', 2, (struct.pack('<iiii', left, top, 0, 0) +
-                              struct.pack('<HHHHH', black, black, black, black, white) +
-                              bytes(6)).hex())
-
-
-RAWPREPARE = {
-    'the camera': _rawprepare(72, 38, 512, 16383),
-}
-# exposure in the automatic mode, which puts the brightest 1 % of the picture
-# at -1 EV (mode 1, black -0.000244, exposure (computed), percentile 99,
-# target level -1 EV, compensate the exposure bias)
-AUTO_EXPOSURE = ('exposure', 6, struct.pack('<i', 1).hex() + '000080b9' +
-                 struct.pack('<fff', 0.0, 99.0, -1.0).hex() + struct.pack('<i', 1).hex())
-
-
-def baseline_modules(path):
-    '''Edits that darktable needs for a raw file to come out right, if the
-    history has none of them: (operation, modversion, params) list.'''
-    modules = []
-    try:
-        r = subprocess.run(['exiftool', '-j', '-Model', '-WB_RGGBLevelsAsShot', path],
-                           capture_output=True, timeout=30)
-        info = json.loads(r.stdout.decode('utf-8', 'replace'))[0]
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        info = {}
-    if info.get('Model') in RAWPREPARE:
-        modules.append(RAWPREPARE[info['Model']])
-    try:
-        red, g1, g2, blue = [int(v) for v in str(info['WB_RGGBLevelsAsShot']).split()]
-        g = (g1 + g2) / 2
-        params = struct.pack('<ffffi', red / g, 1.0, blue / g, 1.0, 0).hex()
-        modules.append(('temperature', 4, params))
-    except (KeyError, ValueError):
-        pass
-    modules.append(AUTO_EXPOSURE)
-    return modules
+from xmpmeta import baseline_modules, RAWPREPARE, AUTO_EXPOSURE   # noqa: F401
 
 
 def develop(path, kind, status=lambda m: None):
@@ -246,13 +203,25 @@ def develop(path, kind, status=lambda m: None):
     return out
 
 
+def clear_developed(path):
+    '''Remove the developed files of a raw file (the view and the TIFF, with
+    their keys), so that they are made again when needed.'''
+    folder, name = os.path.split(path)
+    stem = os.path.splitext(name)[0]
+    for f in (stem + '-view.jpg', stem + '-view.jpg.key', stem + '.tif', stem + '.tif.key'):
+        try:
+            os.remove(os.path.join(folder, EXPORTS, f))
+        except OSError:
+            pass
+
+
 def related_files(path):
     '''Everything that belongs to a capture: the sidecar, its preview
     (capture_NNN -> preview_NNN.jpg) and the files made from it.'''
     import re
     folder, name = os.path.split(path)
     stem = os.path.splitext(name)[0]
-    files = [path, path + '.xmp',
+    files = [path, path + '.xmp', path + '.xmp.bak',
              os.path.join(folder, EXPORTS, stem + '.tif'),
              os.path.join(folder, EXPORTS, stem + '-preview.jpg'),
              os.path.join(folder, EXPORTS, stem + '-view.jpg'),

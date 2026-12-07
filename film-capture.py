@@ -567,6 +567,12 @@ class GTKApp:
                 sub.append(it)
             with_item.set_submenu(sub)
             menu.append(with_item)
+        if path.lower().endswith(xmpmeta.RAW_EXTENSIONS):
+            redo = Gtk.MenuItem.new_with_label('Redevelop')
+            redo.set_tooltip_text('Start the darktable edits again from the standard '
+                                  'development, and make the developed pictures again')
+            redo.connect('activate', lambda i: self.redevelop_image(path))
+            menu.append(redo)
         menu.append(Gtk.SeparatorMenuItem())
         delete_item = Gtk.MenuItem.new_with_label('Delete...')
         delete_item.connect('activate', lambda i: self.delete_image(path))
@@ -616,6 +622,44 @@ class GTKApp:
                         + (f" (rotation written to {n} sidecars)" if n else ""))
         except tools.ToolError as e:
             self.status(str(e))
+
+    def redevelop_image(self, path):
+        '''Right click > Redevelop: the darktable edits in the sidecar are
+        replaced by the standard development and the rotation, and the
+        developed pictures are made again. (Needed when darktable has put its
+        own, white, default history in the sidecar, or the way of developing
+        has changed.)'''
+        if xmpmeta.has_own_edits(path):
+            ask = Gtk.MessageDialog(
+                transient_for=self.window, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                text=f"Redevelop {os.path.basename(path)}?")
+            ask.format_secondary_text(
+                "Its darktable edits will be replaced by the standard development "
+                "(black level, white balance, automatic exposure) and the rotation. "
+                "The old sidecar is kept as " + os.path.basename(path) + ".xmp.bak.")
+            ask.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            ask.add_button("Redevelop", Gtk.ResponseType.OK).get_style_context().add_class('destructive-action')
+            answer = ask.run()
+            ask.destroy()
+            if answer != Gtk.ResponseType.OK:
+                return
+
+        def work():
+            try:
+                k = xmpmeta.rotation(xmpmeta.read(path)[0])
+                xmpmeta.redevelop_sidecar(path, k)
+                tools.clear_developed(path)
+            except (OSError, xmpmeta.MetaError, subprocess.SubprocessError, ValueError) as e:
+                self.status(f"Could not redevelop {os.path.basename(path)}: {e}")
+                return
+            self.status(f"Redeveloped {os.path.basename(path)}; in darktable load its "
+                        f"sidecar again (history stack > load sidecar file)")
+            dialog = self.dialogs.get(path)
+            if dialog:
+                GLib.idle_add(lambda: dialog.forget_developed(path) or False)
+        self.status(f"Redeveloping {os.path.basename(path)}...")
+        threading.Thread(target=work, daemon=True).start()
 
     def delete_image(self, path):
         '''Ask, then move a capture, its sidecar and the files made from it

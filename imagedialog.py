@@ -200,6 +200,13 @@ class ImageDialog(Gtk.Window):
         else:
             self.view_label.set_text(f'Embedded JPEG: {embedded}' if embedded else '')
 
+    def forget_developed(self, key):
+        '''The developed picture of an image is out of date: make it again if it
+        is the one that is shown.'''
+        self.developed.pop(key, None)
+        if self.key == key and self.mode == 'developed' and self.data:
+            self.show_picture()
+
     def dims(self, size):
         '''"6960 \u00d7 4640 px" for a (width, height), as it is shown (swapped if
         the picture is turned a quarter); '' for None.'''

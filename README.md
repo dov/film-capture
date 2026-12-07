@@ -64,6 +64,12 @@ rewrote), and then opens darktable. darktable only reads a sidecar when it impor
 the image, and writes its own state back to it; so for an image that is already in
 its library, close darktable, press `D` here, and use "load sidecar file" on the
 image in the lighttable (or remove it from the library and import it again).
+darktable 5.6 develops the raw files of the the camera white (it has the wrong black level),
+so a sidecar that has no edits of the user's gets basic edits too (black level, as-shot
+white balance, automatic exposure), written when the image is captured and by `D`
+(which does it for the raw files of the whole directory). They are the same edits that
+the developed view and the exports use. A sidecar that already has other edits is not
+touched. Without this, the image is white when opened in darktable's darkroom.
 The sidecar also gets history hashes that mark it as edited: otherwise darktable
 treats the rotation as an automatic default, and the lighttable thumbnail (the camera's
 embedded JPEG) stays unrotated, though the image is turned when opened. No other program (including
@@ -85,6 +91,14 @@ open (tags and comment), "Open with" a tool, and delete. Delete moves the captur
 its sidecar, its `preview_NNN.jpg` and anything exported from it to the trash
 (if the disk has no trash it asks before deleting for good). Tools > Open last
 capture with does the same for the newest image in the roll.
+
+"Redevelop" in the same right click menu starts the darktable edits of a raw file again
+from the standard development and its rotation (the sidecar is kept as `.xmp.bak`, and
+you are asked first if it holds edits of your own), and removes the developed pictures so
+that they are made again. Use it when an image is still white in darktable (darktable
+puts its own white default history in a sidecar when it opens an image), or after the
+way of developing changed. Afterwards load the sidecar again in darktable (history
+stack > load sidecar file), since darktable only reads it on import.
 
 The tools are in `~/.config/film-capture/tools.json` (darktable, GIMP and Krita if
 installed, without a file). Each has a `source`: `raw` (the captured file),
