@@ -366,7 +366,7 @@ class GTKApp:
         of it in the roll. The file may be a RAW, so this is done in a thread.'''
         def work():
             try:
-                xmpmeta.record_capture(path, negative)
+                xmpmeta.record_capture(path, negative, orientation)
             except (OSError, xmpmeta.MetaError, subprocess.SubprocessError) as e:
                 self.status(f"Could not write the metadata of {path}: {e}")
             arr = load_thumbnail(path) if os.path.exists(path) else None
@@ -380,8 +380,7 @@ class GTKApp:
         '''Put the captures of earlier runs (the capture_* files in this
         folder) in the roll. Reading the thumbnails takes a moment, so it is
         done in a thread, and the roll fills up while the program is in use.
-        The negative state comes from the sidecar tags. (Rotation is not
-        stored, so these are shown unrotated.)'''
+        The negative state and rotation come from the sidecar tags.'''
         files = find_captures()[-ROLL_HISTORY_MAX:]
         if not files:
             return
@@ -394,10 +393,11 @@ class GTKApp:
                 if arr is None:
                     continue
                 try:
-                    negative = xmpmeta.is_negative(xmpmeta.read(path)[0])
+                    tags = xmpmeta.read(path)[0]
+                    negative, orientation = xmpmeta.is_negative(tags), xmpmeta.rotation(tags)
                 except (OSError, xmpmeta.MetaError, subprocess.SubprocessError, ValueError):
-                    negative = False
-                GLib.idle_add(self.roll_add, arr, path, negative, 0, True)
+                    negative, orientation = False, 0
+                GLib.idle_add(self.roll_add, arr, path, negative, orientation, True)
                 n += 1
             self.status(f"Loaded {n} earlier captures into the roll")
         threading.Thread(target=work, daemon=True).start()
@@ -420,7 +420,8 @@ class GTKApp:
     def roll_item(self, path):
         '''What the roll shows for an image: (pixbuf, caption, tooltip, badge).'''
         d = self.roll_data[path]
-        tooltip = os.path.abspath(path) + ("\nNegative" if d['negative'] else "")
+        tooltip = (os.path.abspath(path) + ("\nNegative" if d['negative'] else "")
+                   + (f"\nRotated {d['orientation'] * 90}\u00b0" if d['orientation'] else ""))
         return (self.make_pixbuf(d['arr'], d['negative'], d['orientation']),
                 os.path.basename(path), tooltip,
                 "NEGATIVE" if d['negative'] else None)
@@ -440,16 +441,20 @@ class GTKApp:
         # A bigger picture than the thumbnail, shown like the viewer showed it
         big = load_thumbnail(path, 1400) if os.path.exists(path) else None
         arr = d['arr'] if big is None else big
-        pixbuf = self.make_pixbuf(arr, d['negative'], d['orientation'])
+        negative = d['negative']
+
+        def render(k):
+            return self.make_pixbuf(arr, negative, k)
 
         def save(new_tags, new_comment):
             xmpmeta.write(path, new_tags, new_comment)
             d['negative'] = xmpmeta.is_negative(new_tags)
+            d['orientation'] = xmpmeta.rotation(new_tags)
             self.roll.update_image(path, *self.roll_item(path))
             self.status(f"Saved tags and comment of {os.path.basename(path)}")
 
         self.dialogs[path] = ImageDialog(
-            self.window, os.path.basename(path), pixbuf, tags, comment,
+            self.window, os.path.basename(path), render, d['orientation'], tags, comment,
             on_save=save, on_close=lambda: self.dialogs.pop(path, None))
 
     def log_event(self, **fields):

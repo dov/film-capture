@@ -7,7 +7,9 @@
 #   tags    -> dc:subject      (darktable shows them as tags)
 #   comment -> dc:description  (darktable's "description")
 #
-#  The keyword "negative" marks a negative. exiftool does the XMP
+#  The keyword "negative" marks a negative. The keywords "rot90", "rot180"
+#  and "rot270" tell how far the picture was turned counter clockwise
+#  in the viewer (none = not turned). exiftool does the XMP
 #  editing. It keeps the rest of an existing sidecar, e.g. darktable's
 #  edit history, and handles unicode.
 ######################################################################
@@ -18,6 +20,7 @@ import subprocess
 import tempfile
 
 NEGATIVE_TAG = 'negative'
+ROTATION_TAGS = {1: 'rot90', 2: 'rot180', 3: 'rot270'}   # counter clockwise
 CREATOR = 'film-capture'      # xmp:CreatorTool of the sidecars that we create
 
 TEMPLATE = '''<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
@@ -41,6 +44,24 @@ def sidecar_path(path):
 
 def is_negative(tags):
     return NEGATIVE_TAG in [t.lower() for t in tags]
+
+
+def rotation(tags):
+    '''Number of 90 degree counter clockwise turns (0..3) that the tags say.'''
+    lower = [t.lower() for t in tags]
+    for k, name in ROTATION_TAGS.items():
+        if name in lower:
+            return k
+    return 0
+
+
+def with_rotation(tags, k):
+    '''The tags with the rotation tag replaced by the one for k turns.'''
+    names = set(ROTATION_TAGS.values())
+    tags = [t for t in tags if t.lower() not in names]
+    if k % 4:
+        tags.append(ROTATION_TAGS[k % 4])
+    return tags
 
 
 def _is_ours(sidecar):
@@ -97,16 +118,20 @@ def write(path, tags, comment):
         raise MetaError(out.strip() or 'exiftool failed')
 
 
-def record_capture(path, negative):
-    '''Called for a new capture: remember that it is a negative.
+def record_capture(path, negative, orientation=0):
+    '''Called for a new capture: remember that it is a negative, and how it
+    was rotated.
 
     A sidecar that we made for an earlier picture with the same file name
     is stale, and is removed. One that is not ours (darktable's) is kept,
-    and only gets the tag. Nothing is written for a positive.'''
+    and only gets the tag. Nothing is written for an unrotated positive.'''
     sidecar = sidecar_path(path)
     if os.path.exists(sidecar) and _is_ours(sidecar):
         os.remove(sidecar)
-    if negative:
+    if negative or orientation % 4:
         tags, comment = read(path)
-        if not is_negative(tags):
-            write(path, tags + [NEGATIVE_TAG], comment)
+        new = with_rotation(tags, orientation)
+        if negative and not is_negative(new):
+            new.append(NEGATIVE_TAG)
+        if new != tags:
+            write(path, new, comment)

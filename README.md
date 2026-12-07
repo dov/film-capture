@@ -48,7 +48,10 @@ Double click an image in the roll to open it in a window, where tags and a
 comment can be edited (Ctrl+Enter saves). They are stored in the image's .xmp
 sidecar file (`dc:subject` and `dc:description`, which darktable reads as tags
 and description); the image file itself is never written to. The tag `negative`
-marks a negative, and is added automatically when you capture with `n` on. No other program (including
+marks a negative, and is added automatically when you capture with `n` on. Likewise
+`rot90`, `rot180` or `rot270` records that the picture was rotated (counter clockwise)
+with `r` at capture; the roll shows it rotated again at startup.
+Editing these tags in the dialog changes the roll thumbnail. No other program (including
 the `gphoto2` command line) can use the camera while the program runs.
 
 `--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no
