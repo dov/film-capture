@@ -23,8 +23,12 @@ import threading
 import json
 import signal
 import datetime
+import subprocess
 from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
 from navmap import NavMap
+from filmroll import FilmRoll
+from imagedialog import ImageDialog
+import xmpmeta
 
 CAPTURE_LOG = 'capture_log.jsonl'
 
@@ -50,6 +54,23 @@ def find_video_device(name='USB Video'):
         if idx == 0 and dev_name.startswith(name):
             return '/dev/' + os.path.basename(d)
     raise RuntimeError(f"Video device '{name}' not found")
+
+def load_thumbnail(path, size=320):
+    '''A small RGB array of an image file: a JPEG directly, or the preview
+    that a RAW file (CR3...) contains. None if that fails.'''
+    try:
+        if os.path.splitext(path)[1].lower() in ('.jpg', '.jpeg'):
+            img = Image.open(path)
+        else:
+            data = subprocess.run(['exiftool', '-b', '-PreviewImage', path],
+                                  capture_output=True, timeout=30).stdout
+            img = Image.open(io.BytesIO(data))
+        img.draft('RGB', (size, size))
+        img = img.convert('RGB')
+        img.thumbnail((size, size))
+        return np.asarray(img)
+    except Exception:
+        return None
 
 class GTKApp:
     # The camera's zoom command accepts 5 and 10, but ON THIS CAMERA BOTH GIVE
@@ -81,7 +102,7 @@ class GTKApp:
         # Initialize GTK
         self.window = Gtk.Window()
         self.window.connect("destroy", Gtk.main_quit)
-        self.window.set_default_size(800, 600)
+        self.window.set_default_size(1500, 1000)
         self.frame_id = 0
         self.capture_id = first_idx
         self.orientation = 0
@@ -93,7 +114,14 @@ class GTKApp:
         # Layout: image viewer above a status bar
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.window.add(vbox)
-        vbox.pack_start(self.giv, True, True, 0)
+        # The viewer, with the roll of captured images to its right
+        self.roll = FilmRoll(on_open=self.open_image)
+        self.roll_data = {}         # path -> what the roll needs to redraw an image
+        self.dialogs = {}           # path -> open ImageDialog
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        hbox.pack_start(self.giv, True, True, 0)
+        hbox.pack_start(self.roll, False, False, 0)
+        vbox.pack_start(hbox, True, True, 0)
         sbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.statusbar = Gtk.Statusbar()
         self.status_ctx = self.statusbar.get_context_id("film-capture")
@@ -279,7 +307,8 @@ class GTKApp:
 
     def autofocus_frame(self):
         self.status("Autofocusing...")
-        self.run_camera('autofocus', ok=lambda _: self.status("Autofocus done"))
+        self.run_camera('autofocus',
+                        ok=lambda secs: self.status(f"Autofocus done ({secs:.1f} s)"))
 
     def capture_frame(self):
         if self.camera_busy:
@@ -288,6 +317,9 @@ class GTKApp:
         if self.last_pixbuf is None:
             self.status("No image yet")
             return
+        # The roll remembers how the image looked when it was captured, whatever
+        # is toggled later
+        negative, orientation = self.negative, self.orientation
         stem = f"capture_{self.capture_id:03d}"
         preview_filename = f"preview_{self.capture_id:03d}.jpg"
         self.capture_id += 1
@@ -307,10 +339,68 @@ class GTKApp:
                            downloaded=True)
             self.status(f"Captured {camera_path} -> {local} "
                         f"({time.time() - t0:.1f} s)")
+            self.add_to_roll(str(local), preview_filename, negative, orientation)
         def fail(error):
             self.log_event(event='error', preview=preview_filename,
                            error=str(error))
         self.run_camera('capture', stem, self.autofocus, ok=done, fail=fail)
+
+    def add_to_roll(self, path, fallback, negative, orientation):
+        '''Record the negative state of the captured file, and put a thumbnail
+        of it in the roll. The file may be a RAW, so this is done in a thread.'''
+        def work():
+            try:
+                xmpmeta.record_capture(path, negative)
+            except (OSError, xmpmeta.MetaError, subprocess.SubprocessError) as e:
+                self.status(f"Could not write the metadata of {path}: {e}")
+            arr = load_thumbnail(path) if os.path.exists(path) else None
+            if arr is None:
+                arr = load_thumbnail(fallback)       # the preview we saved
+            if arr is not None:
+                GLib.idle_add(self.roll_add, arr, path, negative, orientation)
+        threading.Thread(target=work, daemon=True).start()
+
+    def roll_add(self, arr, path, negative, orientation):
+        # Shown the way the image looked in the viewer when it was captured
+        self.roll_data[path] = dict(arr=arr, negative=negative,
+                                    orientation=orientation)
+        self.roll.add_image(path, *self.roll_item(path))
+        return False
+
+    def roll_item(self, path):
+        '''What the roll shows for an image: (pixbuf, caption, tooltip, badge).'''
+        d = self.roll_data[path]
+        tooltip = os.path.abspath(path) + ("\nNegative" if d['negative'] else "")
+        return (self.make_pixbuf(d['arr'], d['negative'], d['orientation']),
+                os.path.basename(path), tooltip,
+                "NEGATIVE" if d['negative'] else None)
+
+    def open_image(self, path):
+        '''Double click in the roll: a window with the image, for editing
+        its tags and comment.'''
+        if path in self.dialogs:
+            self.dialogs[path].present()
+            return
+        d = self.roll_data[path]
+        try:
+            tags, comment = xmpmeta.read(path)
+        except (OSError, xmpmeta.MetaError, subprocess.SubprocessError) as e:
+            self.status(f"Could not read the tags of {path}: {e}")
+            return
+        # A bigger picture than the thumbnail, shown like the viewer showed it
+        big = load_thumbnail(path, 1400) if os.path.exists(path) else None
+        arr = d['arr'] if big is None else big
+        pixbuf = self.make_pixbuf(arr, d['negative'], d['orientation'])
+
+        def save(new_tags, new_comment):
+            xmpmeta.write(path, new_tags, new_comment)
+            d['negative'] = xmpmeta.is_negative(new_tags)
+            self.roll.update_image(path, *self.roll_item(path))
+            self.status(f"Saved tags and comment of {os.path.basename(path)}")
+
+        self.dialogs[path] = ImageDialog(
+            self.window, os.path.basename(path), pixbuf, tags, comment,
+            on_save=save, on_close=lambda: self.dialogs.pop(path, None))
 
     def log_event(self, **fields):
         '''Append one json line to the capture log, flushed right away so that
@@ -545,12 +635,15 @@ class GTKApp:
         self.giv.set_image(pixbuf)
         return False
 
-    def make_pixbuf(self, frame_data):
-        '''Apply negative and rotation to an RGB uint8 array, and make a pixbuf.'''
-        if self.negative:
+    def make_pixbuf(self, frame_data, negative=None, orientation=None):
+        '''Apply negative and rotation to an RGB uint8 array, and make a pixbuf.
+        They default to the current settings.'''
+        negative = self.negative if negative is None else negative
+        orientation = self.orientation if orientation is None else orientation
+        if negative:
             frame_data = self.convert_negative_to_positive(frame_data)
-        if self.orientation:
-            frame_data = np.rot90(frame_data, k=self.orientation)
+        if orientation:
+            frame_data = np.rot90(frame_data, k=orientation)
         height, width, _ = frame_data.shape
         # Copy the pixels into a GLib.Bytes owned by the pixbuf. (new_from_data
         # does not copy, and the temporary buffer would be freed -> segfault.)

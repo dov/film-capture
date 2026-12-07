@@ -38,7 +38,15 @@ pixels (1392 of 6960). The camera also accepts x10 over USB, but shows the same
 view as x5.
 While magnified, a small map in the status bar shows the whole picture (as it was
 at x1) with a yellow square for the current view. Drag the square, or click
-elsewhere on the map, to move the view; the arrow keys and Home do the same. No other program (including
+elsewhere on the map, to move the view; the arrow keys and Home do the same.
+
+A roll of thumbnails of the images captured in this session (taken from the
+RAW file's embedded preview) is shown to the right of the picture.
+Double click an image in the roll to open it in a window, where tags and a
+comment can be edited (Ctrl+Enter saves). They are stored in the image's .xmp
+sidecar file (`dc:subject` and `dc:description`, which darktable reads as tags
+and description); the image file itself is never written to. The tag `negative`
+marks a negative, and is added automatically when you capture with `n` on. No other program (including
 the `gphoto2` command line) can use the camera while the program runs.
 
 `--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no

@@ -36,6 +36,10 @@ import queue
 import threading
 import time
 
+import io
+
+import numpy as np
+from PIL import Image
 import gphoto2 as gp
 
 SENSOR_W, SENSOR_H = 6960, 4640          # the camera
@@ -44,11 +48,38 @@ ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR     # 5568
 ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR     # 3712
 ZOOM_CENTER = (ZOOM_MAX_X // 2, ZOOM_MAX_Y // 2)
 LIVE_VIEW_SETTLE_S = 0.6     # min time from first frame to the zoom command
-AUTOFOCUS_WAIT_S = 5         # keep the session busy while the camera focuses
+AUTOFOCUS_MAX_WAIT_S = 5     # give up waiting for the camera to finish focusing
+AUTOFOCUS_MIN_WAIT_S = 0.5   # focusing takes at least this long to start moving
+AUTOFOCUS_STABLE_S = 0.4     # the picture must be this long stable...
+AUTOFOCUS_STABLE_FRAC = 0.04 # ...within this fraction of its sharpness
+AUTOFOCUS_BLIND_WAIT_S = 2.0 # without live view we cannot see: wait this long
 
 
 class CameraError(Exception):
     pass
+
+
+def _sharpness(jpeg):
+    '''A number that is larger for a sharper picture: the mean squared
+    gradient of a reduced grayscale version of the JPEG.'''
+    img = Image.open(io.BytesIO(jpeg))
+    img.draft('L', (480, 320))             # fast: decode at reduced size
+    a = np.asarray(img.convert('L'), dtype=np.float32)
+    return float((np.diff(a, axis=1) ** 2).mean() + (np.diff(a, axis=0) ** 2).mean())
+
+
+def _is_stable(history):
+    '''True if the sharpness of the last AUTOFOCUS_STABLE_S seconds of frames
+    varied less than AUTOFOCUS_STABLE_FRAC.'''
+    if not history:
+        return False
+    t_end = history[-1][0]
+    if t_end - history[0][0] < AUTOFOCUS_STABLE_S:
+        return False
+    recent = [v for t, v in history if t > t_end - AUTOFOCUS_STABLE_S]
+    if len(recent) < 5:
+        return False
+    return (max(recent) - min(recent)) < AUTOFOCUS_STABLE_FRAC * (sum(recent) / len(recent))
 
 
 class CameraSession(threading.Thread):
@@ -202,6 +233,8 @@ class CameraSession(threading.Thread):
             self._last_drain = now
 
     def _frame(self):
+        '''Get one live view frame, pass it on, and return its bytes (None
+        if there was no usable frame).'''
         try:
             f = self.cam.capture_preview()
             data = bytes(f.get_data_and_size())
@@ -209,13 +242,13 @@ class CameraSession(threading.Thread):
             # Busy etc. while the camera is doing something else
             self._frame_errors += 1
             time.sleep(0.1)
-            return
+            return None
         # Live view sends empty frames for the first calls, and some junk
         # while the camera is busy. Skip anything that is not a JPEG.
         if not data.startswith(b'\xff\xd8'):
             self._frame_errors += 1
             time.sleep(0.05)
-            return
+            return None
         self._frame_errors = 0
         if self.live_started is None:
             self.live_started = time.time()
@@ -224,6 +257,7 @@ class CameraSession(threading.Thread):
                 self.on_frame(data)
             except Exception:
                 pass        # a bad frame must never stop the camera thread
+        return data
 
     def _drain(self, timeout_ms):
         '''Read pending camera events. libgphoto2 expects them to be read,
@@ -288,15 +322,38 @@ class CameraSession(threading.Thread):
         return new
 
     def _cmd_autofocus(self):
-        '''Autofocus once. The session stays open, which autofocus needs.'''
+        '''Autofocus once, and return when it seems to be done (returns the
+        seconds it took). The session stays open, which autofocus needs.
+
+        The camera sends no "focus done" event: the only property that
+        changed during focusing in a USB trace (0xd1b7) stays silent when the
+        scene is already in focus. So the end is detected in the live view:
+        focusing is over when the sharpness of the picture has stopped
+        changing. Without live view we just wait AUTOFOCUS_BLIND_WAIT_S.'''
         self._set('autofocusdrive', 1)
         t0 = time.time()
-        while time.time() - t0 < AUTOFOCUS_WAIT_S:
-            self._pump(0.1)
+        history = []                       # (time, sharpness)
+        while True:
+            waited = time.time() - t0
+            if waited > AUTOFOCUS_MAX_WAIT_S:
+                break
+            if self.live_view:
+                data = self._frame()
+                if data is not None:
+                    history.append((time.time(), _sharpness(data)))
+                self._drain(0)
+                if waited >= AUTOFOCUS_MIN_WAIT_S and _is_stable(history):
+                    break
+            else:
+                time.sleep(0.05)
+                self._drain(0)
+                if waited >= AUTOFOCUS_BLIND_WAIT_S:
+                    break
         try:
             self._set('cancelautofocus', 1)
         except CameraError:
             pass
+        return time.time() - t0
 
     def _cmd_capture(self, stem, autofocus=False):
         '''Take a picture, download it to <stem>.<extension of the camera
