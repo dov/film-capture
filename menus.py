@@ -82,6 +82,7 @@ class Controls:
             None,
             ('_Negative', 'n', None, 'negative'),
             ('_Rotate', 'r', a.rotate),
+            ('_Histogram', 'h', None, 'histogram'),
             ('_Magnified live view (x5)', 'm', None, 'magnified'),
             ('Exposure compensation _up', '+', lambda: a.change_exposure(+1)),
             ('Exposure compensation _down', '-', lambda: a.change_exposure(-1)),
@@ -159,6 +160,7 @@ class Controls:
              ('object-rotate-left', 'object-rotate-left-symbolic', 'view-refresh'))
         toggle('Magnify', 'Live view magnification x1 / x5 (m)', 'magnified',
                ('zoom-in', 'zoom-in-symbolic'), camera_only=True)
+        toggle('Histogram', 'Show / hide the histogram (h)', 'histogram')
         push('EV -', 'Exposure compensation down (-)', lambda: a.change_exposure(-1),
              camera_only=True)
         push('EV +', 'Exposure compensation up (+)', lambda: a.change_exposure(+1),
@@ -176,7 +178,8 @@ class Controls:
     def state(self, name):
         a = self.app
         return {'autofocus': a.autofocus, 'negative': a.negative,
-                'magnified': a.magnification > 1 and not a.hdmi}[name]
+                'magnified': a.magnification > 1 and not a.hdmi,
+                'histogram': a.histogram_on}[name]
 
     def toggled(self, name, widget):
         '''A check item or toggle button was clicked (or set by sync(), which
@@ -185,7 +188,7 @@ class Controls:
             return
         a = self.app
         {'autofocus': a.toggle_autofocus, 'negative': a.toggle_negative,
-         'magnified': a.step_magnification}[name]()
+         'magnified': a.step_magnification, 'histogram': a.toggle_histogram}[name]()
         a.update_state()
 
     def sync(self):

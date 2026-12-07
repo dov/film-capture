@@ -27,6 +27,7 @@ import subprocess
 import re
 from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
 from navmap import NavMap
+import histogram
 from filmroll import FilmRoll
 from imagedialog import ImageDialog
 import xmpmeta
@@ -207,6 +208,14 @@ class GTKApp:
         self.navmap.set_margin_top(3)
         self.navmap.set_margin_bottom(3)
         sbox.pack_start(self.navmap, False, False, 0)
+        # The histogram of the live view, next to the map
+        self.histogram = histogram.Histogram()
+        self.histogram.set_no_show_all(True)
+        self.histogram.set_margin_start(6)
+        self.histogram.set_margin_top(3)
+        self.histogram.set_margin_bottom(3)
+        self.histogram_on = True
+        sbox.pack_start(self.histogram, False, False, 0)
         # Two lines next to the map: the latest message, and the state
         text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         text_box.set_valign(Gtk.Align.CENTER)
@@ -225,6 +234,7 @@ class GTKApp:
 
         # Show the GTK window
         self.window.show_all()
+        self.histogram.show()
 
         if self.hdmi:
             self.start_hdmi(device or find_video_device('USB Video'), do_nv2)
@@ -310,6 +320,18 @@ class GTKApp:
         self.session.submit(name, *args, done=finished)
         return True
 
+    def feed_histogram(self, frame):
+        '''Update the histogram from a frame as the camera sent it. Called from
+        the thread that gets the frames; it takes about a millisecond.'''
+        if self.histogram_on and self.histogram.due():
+            counts, low, high = histogram.compute(frame)
+            GLib.idle_add(self.histogram.set_counts, counts, low, high)
+
+    def toggle_histogram(self):
+        self.histogram_on = not self.histogram_on
+        self.histogram.set_visible(self.histogram_on)
+        self.status(f"Histogram: {'on' if self.histogram_on else 'off'}")
+
     def on_live_frame(self, jpeg):
         # Called from the camera thread with a live view frame
         img = Image.open(io.BytesIO(jpeg)).convert('RGB')
@@ -317,6 +339,7 @@ class GTKApp:
             # The map shows the latest unmagnified picture
             self.thumb_raw = np.asarray(img.resize((240, 160), Image.BILINEAR))
         frame = np.asarray(img)
+        self.feed_histogram(frame)
         pixbuf = self.make_pixbuf(frame)
         with self.frame_lock:
             scheduled = self.pending_pixbuf is not None
@@ -816,6 +839,7 @@ class GTKApp:
         ("c", "Capture a photo (capture_NNN.<camera extension> + preview)"),
         ("r", "Rotate the image"),
         ("n", "Toggle negative / positive"),
+        ("h", "Show / hide the histogram (click it: log / linear)"),
         ("d", "Browse, create and pick the film directory that captures go to"),
         ("D (shift+d)", "Open the current directory in darktable"),
         ("i", "Edit the info (title, film stock, notes) of the current directory"),
@@ -930,6 +954,8 @@ class GTKApp:
             self.rotate()
         elif key == Gdk.KEY_n:
             self.toggle_negative()
+        elif key == Gdk.KEY_h:
+            self.toggle_histogram()
         elif key == Gdk.KEY_D:
             self.open_directory_in_darktable()
         elif key == Gdk.KEY_d:
@@ -1089,6 +1115,7 @@ class GTKApp:
         # Skip bad frames, which have (7,7,7) pixels at the start of the first
         # column (checked on the raw frame, before negative and rotation).
         if all(tuple(frame_data[i,0])!=(7,7,7) for i in range(10)):
+            self.feed_histogram(frame_data)
             # GTK must only be touched from the main thread.
             GLib.idle_add(self.show_pixbuf, self.make_pixbuf(frame_data))
             time.sleep(1.0/15)

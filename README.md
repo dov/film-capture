@@ -40,6 +40,13 @@ While magnified, a small map in the status bar shows the whole picture (as it wa
 at x1) with a yellow square for the current view. Drag the square, or click
 elsewhere on the map, to move the view; the arrow keys and Home do the same.
 
+A histogram of the live view (red, green, blue) is in the status bar, next to the
+map. It shows the frame as the camera sends it (so not inverted in negative mode),
+which is what the exposure depends on. Click it to switch between log and linear
+scale; a red mark in its top right corner means that over 1 % of the pixels are
+clipped at the bright end, a blue one at the dark end. `h`, Edit > Histogram or the
+toolbar button hide and show it.
+
 A roll of thumbnails of the captured images (taken from the RAW file's embedded
 preview) is shown to the right of the picture. At startup it is filled with the
 `capture_*` files that are already in the current folder (the newest 200), with
