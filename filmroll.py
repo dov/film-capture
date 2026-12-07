@@ -54,15 +54,18 @@ class FilmRoll(Gtk.ScrolledWindow):
         item.set_tooltip_text(tooltip or None)
         item.show_all()
 
-    def add_image(self, key, pixbuf, caption, tooltip=None, badge=None):
+    def add_image(self, key, pixbuf, caption, tooltip=None, badge=None, position=None):
         '''Append a thumbnail of pixbuf, with a caption below it, and an
         optional badge (e.g. "NEGATIVE") in a color below that. key
-        identifies the image in update_image() and on_open().'''
+        identifies the image in update_image() and on_open(). With position
+        the image is inserted there instead of at the end.'''
         item = Gtk.EventBox()
         item.connect('button-press-event', self.on_press, key)
         self.fill_item(item, pixbuf, caption, tooltip, badge)
         self.items[key] = item
         self.box.pack_start(item, False, False, 0)
+        if position is not None:
+            self.box.reorder_child(item, position)
         item.show()
         self.count += 1
         # Scroll to the new image, once the box has its new size

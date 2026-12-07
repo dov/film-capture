@@ -40,8 +40,10 @@ While magnified, a small map in the status bar shows the whole picture (as it wa
 at x1) with a yellow square for the current view. Drag the square, or click
 elsewhere on the map, to move the view; the arrow keys and Home do the same.
 
-A roll of thumbnails of the images captured in this session (taken from the
-RAW file's embedded preview) is shown to the right of the picture.
+A roll of thumbnails of the captured images (taken from the RAW file's embedded
+preview) is shown to the right of the picture. At startup it is filled with the
+`capture_*` files that are already in the current folder (the newest 200), with
+their negative state from the sidecar.
 Double click an image in the roll to open it in a window, where tags and a
 comment can be edited (Ctrl+Enter saves). They are stored in the image's .xmp
 sidecar file (`dc:subject` and `dc:description`, which darktable reads as tags

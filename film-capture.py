@@ -24,6 +24,7 @@ import json
 import signal
 import datetime
 import subprocess
+import re
 from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
 from navmap import NavMap
 from filmroll import FilmRoll
@@ -54,6 +55,19 @@ def find_video_device(name='USB Video'):
         if idx == 0 and dev_name.startswith(name):
             return '/dev/' + os.path.basename(d)
     raise RuntimeError(f"Video device '{name}' not found")
+
+CAPTURE_EXTENSIONS = ('.cr3', '.cr2', '.jpg', '.jpeg')
+ROLL_HISTORY_MAX = 200       # at most this many earlier captures in the roll
+
+def find_captures(directory='.'):
+    '''The capture_* image files of a folder, in number order
+    (capture_2 before capture_10).'''
+    def natural(name):
+        return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', name)]
+    names = [n for n in os.listdir(directory)
+             if n.startswith('capture_') and
+             os.path.splitext(n)[1].lower() in CAPTURE_EXTENSIONS]
+    return sorted(names, key=natural)
 
 def load_thumbnail(path, size=320):
     '''A small RGB array of an image file: a JPEG directly, or the preview
@@ -118,6 +132,7 @@ class GTKApp:
         self.roll = FilmRoll(on_open=self.open_image)
         self.roll_data = {}         # path -> what the roll needs to redraw an image
         self.dialogs = {}           # path -> open ImageDialog
+        self.roll_history = 0       # earlier captures put in the roll so far
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         hbox.pack_start(self.giv, True, True, 0)
         hbox.pack_start(self.roll, False, False, 0)
@@ -167,6 +182,7 @@ class GTKApp:
                                      on_frame=self.on_live_frame,
                                      on_ready=self.on_camera_ready)
         self.session.start()
+        self.load_roll_history()
 
     def start_hdmi(self, device, do_nv2):
         print(f"Using video device {device}")
@@ -360,11 +376,45 @@ class GTKApp:
                 GLib.idle_add(self.roll_add, arr, path, negative, orientation)
         threading.Thread(target=work, daemon=True).start()
 
-    def roll_add(self, arr, path, negative, orientation):
+    def load_roll_history(self):
+        '''Put the captures of earlier runs (the capture_* files in this
+        folder) in the roll. Reading the thumbnails takes a moment, so it is
+        done in a thread, and the roll fills up while the program is in use.
+        The negative state comes from the sidecar tags. (Rotation is not
+        stored, so these are shown unrotated.)'''
+        files = find_captures()[-ROLL_HISTORY_MAX:]
+        if not files:
+            return
+        self.status(f"Loading {len(files)} earlier captures into the roll...")
+
+        def work():
+            n = 0
+            for path in files:
+                arr = load_thumbnail(path)
+                if arr is None:
+                    continue
+                try:
+                    negative = xmpmeta.is_negative(xmpmeta.read(path)[0])
+                except (OSError, xmpmeta.MetaError, subprocess.SubprocessError, ValueError):
+                    negative = False
+                GLib.idle_add(self.roll_add, arr, path, negative, 0, True)
+                n += 1
+            self.status(f"Loaded {n} earlier captures into the roll")
+        threading.Thread(target=work, daemon=True).start()
+
+    def roll_add(self, arr, path, negative, orientation, history=False):
         # Shown the way the image looked in the viewer when it was captured
         self.roll_data[path] = dict(arr=arr, negative=negative,
                                     orientation=orientation)
-        self.roll.add_image(path, *self.roll_item(path))
+        if path in self.roll.items:
+            # The same file name captured again: replace the old entry
+            self.roll.update_image(path, *self.roll_item(path))
+        elif history:
+            # Earlier captures go above the ones of this run
+            self.roll.add_image(path, *self.roll_item(path), position=self.roll_history)
+            self.roll_history += 1
+        else:
+            self.roll.add_image(path, *self.roll_item(path))
         return False
 
     def roll_item(self, path):
