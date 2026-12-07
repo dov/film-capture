@@ -71,6 +71,13 @@ class FilmRoll(Gtk.ScrolledWindow):
         # Scroll to the new image, once the box has its new size
         GLib.timeout_add(60, self.scroll_to_end)
 
+    def clear(self):
+        '''Remove all images.'''
+        for item in self.box.get_children():
+            self.box.remove(item)
+        self.items = {}
+        self.count = 0
+
     def update_image(self, key, pixbuf, caption, tooltip=None, badge=None):
         item = self.items.get(key)
         if item is not None:

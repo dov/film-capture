@@ -54,6 +54,26 @@ with `r` at capture; the roll shows it rotated again at startup.
 Editing these tags in the dialog changes the roll thumbnail. No other program (including
 the `gphoto2` command line) can use the camera while the program runs.
 
+# Menus and toolbar
+
+The window has a File / Edit / Help menu bar and a toolbar with the common
+actions (capture, autofocus, negative, rotate, magnify, exposure, film
+directories and info). Everything is also on the keyboard (F1 lists the keys), and
+the menu items show their key. Toggles in the menus and toolbar follow the state
+whichever way it is changed. The toolbar does not take the keyboard focus.
+
+# Film directories
+
+Captures, previews and the capture log go to the program's current directory, so
+use one directory per set of negative strips (or slides). `d` opens a tree of the
+directories (from `/`, opened at the current one) to pick one, or to create a new one
+inside the selected directory ("Create and use"); the
+roll then shows that directory's captures, and the next capture number continues
+after the highest one in it. `i` edits the film info of the current directory
+(title, film stock, format, date, owner/source, notes), which is stored as
+`film.json` in it. A newly created directory opens the info window right away.
+Switching is refused while the camera is busy.
+
 `--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no
 magnification). The camera session is the same, but live view is never started.
 

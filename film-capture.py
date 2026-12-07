@@ -30,6 +30,8 @@ from navmap import NavMap
 from filmroll import FilmRoll
 from imagedialog import ImageDialog
 import xmpmeta
+import filmdir
+from menus import Controls
 
 CAPTURE_LOG = 'capture_log.jsonl'
 
@@ -118,7 +120,10 @@ class GTKApp:
         self.window.connect("destroy", Gtk.main_quit)
         self.window.set_default_size(1500, 1000)
         self.frame_id = 0
+        self.first_idx = first_idx
         self.capture_id = first_idx
+        self.directory_dialog = None
+        self.info_dialog = None
         self.orientation = 0
         self.negative = False
 
@@ -128,6 +133,9 @@ class GTKApp:
         # Layout: image viewer above a status bar
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.window.add(vbox)
+        self.controls = Controls(self)
+        vbox.pack_start(self.controls.menubar, False, False, 0)
+        vbox.pack_start(self.controls.toolbar, False, False, 0)
         # The viewer, with the roll of captured images to its right
         self.roll = FilmRoll(on_open=self.open_image)
         self.roll_data = {}         # path -> what the roll needs to redraw an image
@@ -182,7 +190,7 @@ class GTKApp:
                                      on_frame=self.on_live_frame,
                                      on_ready=self.on_camera_ready)
         self.session.start()
-        self.load_roll_history()
+        self.enter_directory()
 
     def start_hdmi(self, device, do_nv2):
         print(f"Using video device {device}")
@@ -355,7 +363,8 @@ class GTKApp:
                            downloaded=True)
             self.status(f"Captured {camera_path} -> {local} "
                         f"({time.time() - t0:.1f} s)")
-            self.add_to_roll(str(local), preview_filename, negative, orientation)
+            self.add_to_roll(os.path.abspath(local), os.path.abspath(preview_filename),
+                             negative, orientation)
         def fail(error):
             self.log_event(event='error', preview=preview_filename,
                            error=str(error))
@@ -376,12 +385,76 @@ class GTKApp:
                 GLib.idle_add(self.roll_add, arr, path, negative, orientation)
         threading.Thread(target=work, daemon=True).start()
 
+    def next_capture_index(self):
+        '''One more than the highest capture number in this directory, so
+        that nothing is overwritten (first_idx in an empty one).'''
+        nums = [int(m.group(1)) for m in
+                (re.match(r'capture_(\d+)', n) for n in find_captures()) if m]
+        return max(max(nums) + 1, self.first_idx) if nums else self.first_idx
+
+    def enter_directory(self):
+        '''Set up for the current directory: window title, the roll, and the
+        number of the next capture.'''
+        cwd = os.getcwd()
+        self.window.set_title(f"Film capture - {cwd}")
+        self.roll.clear()
+        self.roll_data = {}
+        self.roll_history = 0
+        self.capture_id = max(self.next_capture_index(), self.capture_id
+                              if cwd == getattr(self, 'entered', None) else 0)
+        self.entered = cwd
+        self.load_roll_history()
+        self.update_state()
+
+    def change_directory(self, path, new=False):
+        '''Make path the directory that captures go to. Returns an error text
+        if that is not possible now.'''
+        if self.camera_busy:
+            return "The camera is busy; try again when the capture is done"
+        try:
+            os.chdir(path)
+        except OSError as e:
+            return str(e)
+        for d in list(self.dialogs.values()) + [self.info_dialog]:
+            if d:
+                d.destroy()
+        self.dialogs.clear()
+        self.enter_directory()
+        info = filmdir.read_info('.')
+        self.status(f"{'Created' if new else 'Directory:'} {os.getcwd()}"
+                    + (f" ({info['title']})" if info.get('title') else ""))
+        if new:
+            GLib.idle_add(self.show_film_info)
+        return None
+
+    def show_directories(self):
+        if self.directory_dialog:
+            self.directory_dialog.present()
+            return
+        self.directory_dialog = filmdir.DirectoryDialog(
+            self.window, os.getcwd(), self.change_directory,
+            lambda: setattr(self, 'directory_dialog', None))
+
+    def show_film_info(self):
+        if self.info_dialog:
+            self.info_dialog.present()
+            return False
+        directory = os.getcwd()
+
+        def save(info):
+            filmdir.write_info(directory, info)
+            self.status(f"Saved the film info of {directory}")
+        self.info_dialog = filmdir.FilmInfoDialog(
+            self.window, directory, save,
+            lambda: setattr(self, 'info_dialog', None))
+        return False
+
     def load_roll_history(self):
         '''Put the captures of earlier runs (the capture_* files in this
         folder) in the roll. Reading the thumbnails takes a moment, so it is
         done in a thread, and the roll fills up while the program is in use.
         The negative state and rotation come from the sidecar tags.'''
-        files = find_captures()[-ROLL_HISTORY_MAX:]
+        files = [os.path.abspath(n) for n in find_captures()[-ROLL_HISTORY_MAX:]]
         if not files:
             return
         self.status(f"Loading {len(files)} earlier captures into the roll...")
@@ -404,6 +477,8 @@ class GTKApp:
 
     def roll_add(self, arr, path, negative, orientation, history=False):
         # Shown the way the image looked in the viewer when it was captured
+        if os.path.dirname(path) != os.getcwd():
+            return False                 # from a directory that was left
         self.roll_data[path] = dict(arr=arr, negative=negative,
                                     orientation=orientation)
         if path in self.roll.items:
@@ -481,6 +556,8 @@ class GTKApp:
         ("c", "Capture a photo (capture_NNN.<camera extension> + preview)"),
         ("r", "Rotate the image"),
         ("n", "Toggle negative / positive"),
+        ("d", "Browse, create and pick the film directory that captures go to"),
+        ("i", "Edit the info (title, film stock, notes) of the current directory"),
         ("1", "Reset the frame and capture index to 1"),
         ("Esc", "Quit"),
     ]
@@ -521,7 +598,8 @@ class GTKApp:
 
     def update_state(self):
         '''Show the toggles and counters in the right part of the status bar.'''
-        text = (f"{'HDMI' if self.hdmi else 'Live view'}  |  "
+        text = (f"Dir: {os.path.basename(os.getcwd())}  |  "
+                f"{'HDMI' if self.hdmi else 'Live view'}  |  "
                 f"AF: {'on' if self.autofocus else 'off'}  |  "
                 f"Negative: {'on' if self.negative else 'off'}  |  "
                 f"EV: {'?' if self.exposure_comp is None else self.exposure_comp}  |  "
@@ -531,6 +609,7 @@ class GTKApp:
                 f"Rotation: {self.orientation * 90}\u00b0  |  "
                 f"Next: capture {self.capture_id:03d}, frame {self.frame_id:03d}")
         GLib.idle_add(lambda: self.state_label.set_text(text) or False)
+        GLib.idle_add(self.controls.sync)
         GLib.idle_add(self.refresh_navmap)
 
     def refresh_navmap(self):
@@ -566,8 +645,7 @@ class GTKApp:
         elif key == Gdk.KEY_c:
             self.capture_frame()
         elif key == Gdk.KEY_a:
-            self.autofocus = not self.autofocus
-            self.status(f"Autofocus before capture: {'on' if self.autofocus else 'off'}")
+            self.toggle_autofocus()
         elif key == Gdk.KEY_F:
             self.autofocus_frame()
         elif key in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
@@ -586,20 +664,39 @@ class GTKApp:
                     self.pan(*self.ARROWS[key],
                              big=bool(event.state & Gdk.ModifierType.SHIFT_MASK))
         elif key == Gdk.KEY_r:
-            self.orientation = (self.orientation + 1) % 4
-            self.status(f"Rotation: {self.orientation * 90} degrees")
+            self.rotate()
         elif key == Gdk.KEY_n:
-            self.negative = not self.negative
-            self.status(f"Negative: {'on' if self.negative else 'off'}")
+            self.toggle_negative()
+        elif key == Gdk.KEY_d:
+            self.show_directories()
+        elif key == Gdk.KEY_i:
+            self.show_film_info()
         elif key == Gdk.KEY_1:
-            self.frame_id = self.capture_id = 1
-            self.status("Index reset to 1")
+            self.reset_index()
         else:
             handled = False
         self.update_state()
         # Returning True stops the event here, so the focused giv widget
         # never sees keys that the application has handled.
         return handled
+
+    def toggle_autofocus(self):
+        self.autofocus = not self.autofocus
+        self.status(f"Autofocus before capture: {'on' if self.autofocus else 'off'}")
+
+    def toggle_negative(self):
+        self.negative = not self.negative
+        self.status(f"Negative: {'on' if self.negative else 'off'}")
+
+    def rotate(self):
+        self.orientation = (self.orientation + 1) % 4
+        self.status(f"Rotation: {self.orientation * 90} degrees")
+        self.update_state()
+
+    def reset_index(self):
+        self.frame_id = self.capture_id = 1
+        self.status("Index reset to 1")
+        self.update_state()
 
     def save_frame_to_disk(self):
         if self.last_pixbuf is None:
