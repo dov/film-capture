@@ -62,7 +62,7 @@ class Controls:
         header.set_submenu(menu)
         return header
 
-    CAMERA_ONLY = ('_Magnif', 'Exposure')
+    CAMERA_ONLY = ('_Magnif', 'Exposure', 'Aperture', 'ISO')
 
     def build_menubar(self):
         a = self.app
@@ -86,6 +86,10 @@ class Controls:
             ('_Magnified live view (x5)', 'm', None, 'magnified'),
             ('Exposure compensation _up', '+', lambda: a.change_exposure(+1)),
             ('Exposure compensation _down', '-', lambda: a.change_exposure(-1)),
+            ('Aperture: stop do_wn (higher f-number)', 'p', lambda: a.change_aperture(+1)),
+            ('Aperture: open _up', 'P', lambda: a.change_aperture(-1)),
+            ('ISO: next _higher (Auto, 100, 125, ...)', 'o', lambda: a.change_iso(+1)),
+            ('ISO: next _lower', 'O', lambda: a.change_iso(-1)),
             None,
             ('Reset capture _index to 1', '1', a.reset_index),
         ]))
@@ -164,6 +168,13 @@ class Controls:
         push('EV -', 'Exposure compensation down (-)', lambda: a.change_exposure(-1),
              camera_only=True)
         push('EV +', 'Exposure compensation up (+)', lambda: a.change_exposure(+1),
+             camera_only=True)
+        push('f -', 'Open up the aperture (P)', lambda: a.change_aperture(-1),
+             camera_only=True)
+        push('f +', 'Stop down the aperture, higher f-number (p)',
+             lambda: a.change_aperture(+1), camera_only=True)
+        push('ISO -', 'Lower ISO (O)', lambda: a.change_iso(-1), camera_only=True)
+        push('ISO +', 'Higher ISO (o); the list starts with Auto', lambda: a.change_iso(+1),
              camera_only=True)
         sep()
         push('darktable', 'Open the current directory in darktable (D)',

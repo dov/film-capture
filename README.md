@@ -155,3 +155,42 @@ does that for every program, including EOS Utility.
 
 - "Remotely" run darktable
 
+
+# Remote control (for testing)
+
+The program starts a JSON-RPC 2.0 server on a Unix socket by default
+(`$XDG_RUNTIME_DIR/film-capture.sock`, mode 0600; `--remote-socket PATH` changes
+it, `--no-remote` turns it off). Requests
+and replies are one JSON object per line. All methods run in the GTK thread.
+
+Methods: `ping`, `methods`, `get_state`, `key` (`key` = a GDK key name such as
+`c`, `m`, `Left`; optional `shift`), `capture`, `autofocus_frame`,
+`toggle_autofocus`, `toggle_negative`, `toggle_histogram`, `step_magnification`,
+`change_exposure` (`delta`), `change_aperture` (`delta`: +1 stops down), `change_iso` (`delta`), `set_iso`
+(`value`: `Auto` or e.g. `100`; the choices are in `get_state`), `pan` (`sdx`, `sdy`, `big`), `move_view_to`
+(`x`, `y`), `rotate`, `reset_index`, `save_frame`, `change_directory` (`path`),
+`open_image` (`path`), `screenshot` (`path`, saves the window as a PNG),
+`wait_idle` (`timeout`; returns when no camera command is running), `quit`.
+Most return the state, as `get_state` does.
+
+Camera commands are asynchronous: call `wait_idle` after `capture`, `m`, etc.
+
+```
+./remote-client.py get_state
+./remote-client.py capture && ./remote-client.py wait_idle timeout=60
+./remote-client.py screenshot path=/tmp/shot.png
+```
+
+`remote-client.py` takes `name=value` parameters (JSON values) and uses the
+socket in `$FILM_CAPTURE_SOCK`, or the default one.
+
+At startup the aperture is set to f/5.6 (`--aperture F` to change it, `--aperture keep`
+to leave the camera as it is). `p` / `P` step it; ISO is `o` / `O`.
+
+# Log file
+
+Everything shown in the status bar, every camera command with its result or error
+(with traceback), and libgphoto2's errors are written to
+`~/.local/state/film-capture/film-capture.log` (rotating, 5 MB x 4). Status messages
+are also printed on stdout. `--debug-gphoto` adds libgphoto2's full debug output.
+Over the remote control: `get_log` (`lines`).

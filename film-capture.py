@@ -33,6 +33,9 @@ from imagedialog import ImageDialog
 import xmpmeta
 import filmdir
 import tools
+import remote
+import applog
+import logging
 from menus import Controls
 
 CAPTURE_LOG = 'capture_log.jsonl'
@@ -145,12 +148,18 @@ class GTKApp:
                  device=None,
                  do_nv2=False,
                  autofocus=False,
-                 image_format='RAW'):
+                 image_format='RAW',
+                 aperture=None,
+                 remote_path=None):
         self.hdmi = hdmi
+        self.last_status = ''
+        self.remote = None
         self.autofocus = autofocus
         self.magnification = 1
         self.zoom_pos = ZOOM_CENTER   # top-left of the magnified view, sensor pixels
         self.exposure_comp = None   # known when the camera is open
+        self.aperture = None        # f-number, known when the camera is open
+        self.iso = None             # 'Auto', '100', ...
         self.camera_busy = False    # a command is running in the camera thread
         self.frame_lock = threading.Lock()
         self.pending_pixbuf = None
@@ -243,10 +252,13 @@ class GTKApp:
         self.status("Opening the camera...")
         self.session = CameraSession(live_view=not self.hdmi,
                                      image_format=image_format,
+                                     aperture=aperture,
                                      on_frame=self.on_live_frame,
                                      on_ready=self.on_camera_ready)
         self.session.start()
         self.enter_directory()
+        if remote_path:
+            self.start_remote(remote_path)
 
     def start_hdmi(self, device, do_nv2):
         print(f"Using video device {device}")
@@ -275,9 +287,117 @@ class GTKApp:
         self.pipeline.set_state(Gst.State.PLAYING)
 
     def quit(self):
+        if self.remote:
+            self.remote.stop()
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
         Gtk.main_quit()
+
+    # ------------------------------------------------------------------
+    #  Remote control (JSON-RPC, see remote.py)
+    # ------------------------------------------------------------------
+    def start_remote(self, path):
+        self.remote = remote.RemoteServer(path, self.rpc_methods())
+        self.remote.add_threaded('wait_idle', self.rpc_wait_idle)
+        self.remote.start()
+        print(f"Remote control (JSON-RPC) listening on {path}")
+
+    def rpc_methods(self):
+        '''name -> callable, all called in the GTK thread.'''
+        def call(fn):
+            def wrapper(*a, **k):
+                fn(*a, **k)
+                self.update_state()
+                return self.rpc_state()
+            wrapper.__doc__ = fn.__doc__
+            return wrapper
+        return {
+            'ping': lambda: 'pong',
+            'get_log': lambda lines=50: applog.tail(int(lines)),
+            'methods': lambda: sorted(list(self.rpc_methods()) + ['wait_idle']),
+            'get_state': self.rpc_state,
+            'key': self.rpc_key,
+            'screenshot': self.rpc_screenshot,
+            'save_frame': call(self.save_frame_to_disk),
+            'capture': call(self.capture_frame),
+            'autofocus_frame': call(self.autofocus_frame),
+            'toggle_autofocus': call(self.toggle_autofocus),
+            'toggle_negative': call(self.toggle_negative),
+            'toggle_histogram': call(self.toggle_histogram),
+            'step_magnification': call(self.step_magnification),
+            'change_exposure': call(self.change_exposure),    # delta=+1/-1
+            'change_aperture': call(self.change_aperture),    # delta=+1 (stop down) / -1
+            'change_iso': call(self.change_iso),              # delta=+1 / -1
+            'set_iso': call(self.set_iso),                    # value="Auto" or 100
+            'pan': call(self.pan),                            # sdx, sdy, big
+            'move_view_to': call(self.move_view_to),          # x, y
+            'rotate': call(self.rotate),
+            'reset_index': call(self.reset_index),
+            'change_directory': call(self.change_directory),  # path, new
+            'open_image': call(self.open_image),              # path
+            'quit': lambda: GLib.idle_add(self.quit) and None,
+        }
+
+    def rpc_state(self):
+        return {
+            'directory': os.getcwd(),
+            'hdmi': self.hdmi,
+            'camera_alive': self.session.is_alive(),
+            'camera_busy': self.camera_busy,
+            'autofocus': self.autofocus,
+            'negative': self.negative,
+            'histogram': self.histogram_on,
+            'magnification': self.magnification,
+            'zoom_pos': list(self.zoom_pos),
+            'exposure_comp': self.exposure_comp,
+            'aperture': self.aperture,
+            'iso': self.iso,
+            'iso_choices': self.session.iso_choices,
+            'orientation': self.orientation,
+            'view_size': list(self.view_size) if self.view_size else None,
+            'capture_id': self.capture_id,
+            'frame_id': self.frame_id,
+            'status': self.last_status,
+            'roll': self.roll.keys(),
+        }
+
+    def rpc_key(self, key, shift=False):
+        '''Press a key as if typed in the main window, e.g. key="c", "F1",
+        "Escape", "Left" (key is a GDK key name).'''
+        keyval = Gdk.keyval_from_name(key)
+        if keyval == Gdk.KEY_VoidSymbol or keyval == 0:
+            raise remote.RpcError(f"Unknown key name: {key}", -32602)
+        event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+        event.keyval = keyval
+        event.state = Gdk.ModifierType.SHIFT_MASK if shift else 0
+        handled = self.on_key_press_event(self.window, event)
+        return {'handled': bool(handled), 'state': self.rpc_state()}
+
+    def rpc_screenshot(self, path):
+        '''Save the main window to a PNG file.'''
+        gdkwin = self.window.get_window()
+        pixbuf = Gdk.pixbuf_get_from_window(gdkwin, 0, 0, gdkwin.get_width(),
+                                            gdkwin.get_height())
+        if pixbuf is None:
+            raise remote.RpcError("Could not grab the window")
+        path = os.path.abspath(path)
+        pixbuf.savev(path, 'png', [], [])
+        return {'path': path, 'width': pixbuf.get_width(), 'height': pixbuf.get_height()}
+
+    def rpc_wait_idle(self, timeout=60, settle=0.3):
+        '''Wait (in the connection thread) until no camera command is running.'''
+        end = time.time() + timeout
+        quiet_since = None
+        while time.time() < end:
+            busy = remote.RemoteServer.call_in_gtk(lambda: self.camera_busy, [], {})
+            if busy:
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = time.time()
+            elif time.time() - quiet_since >= settle:
+                return remote.RemoteServer.call_in_gtk(self.rpc_state, [], {})
+            time.sleep(0.05)
+        raise remote.RpcError(f"Still busy after {timeout} s")
 
     # ------------------------------------------------------------------
     #  Camera
@@ -289,8 +409,14 @@ class GTKApp:
                 self.status(f"Camera error: {error}")
             else:
                 self.exposure_comp = self.session.ev
+                self.aperture = self.session.aperture
+                self.iso = self.session.iso
                 self.update_state()
-                self.status(f"Camera ready, image format {self.session.format}")
+                self.status(f"Camera ready, image format {self.session.format}, "
+                            f"f/{self.aperture}")
+                if self.session.aperture_error:
+                    self.status(f"Could not set f/{self.session.wanted_aperture}: "
+                                f"{self.session.aperture_error}")
             return False
         GLib.idle_add(ready)
 
@@ -397,6 +523,34 @@ class GTKApp:
             self.update_state()
             self.status(f"Exposure compensation: {value} EV")
         self.run_camera('step_ev', delta, ok=done)
+
+    def change_aperture(self, delta):
+        '''delta > 0: stop down (higher f-number), delta < 0: open up.'''
+        self.status(f"Aperture {'stopping down' if delta > 0 else 'opening up'}...")
+
+        def done(value):
+            self.aperture = value
+            self.update_state()
+            self.status(f"Aperture: f/{value}")
+        self.run_camera('step_aperture', delta, ok=done)
+
+    def change_iso(self, delta):
+        '''delta > 0: the next higher ISO in the camera's list (Auto, 100, 125, ...).'''
+        self.status("Changing the ISO...")
+
+        def done(value):
+            self.iso = value
+            self.update_state()
+            self.status(f"ISO: {value}")
+        self.run_camera('step_iso', delta, ok=done)
+
+    def set_iso(self, value):
+        '''Set the ISO to "Auto" or a number, e.g. 100.'''
+        def done(v):
+            self.iso = v
+            self.update_state()
+            self.status(f"ISO: {v}")
+        self.run_camera('set_iso', str(value), ok=done)
 
     def autofocus_frame(self):
         self.status("Autofocusing...")
@@ -832,6 +986,8 @@ class GTKApp:
         ("a", "Toggle autofocus before every capture"),
         ("F (shift+f)", "Autofocus once"),
         ("+ / -", "Exposure compensation up / down (also on the numeric keypad)"),
+        ("p / P (shift+p)", "Aperture: stop down (higher f-number) / open up"),
+        ("o / O (shift+o)", "ISO up / down (Auto, 100, 125, ...)"),
         ("m", "Toggle live view magnification x1 / x5 (x5 = 1:1 sensor pixels)"),
         ("Arrow keys", "Move the magnified view (with Shift: bigger steps)"),
         ("Home", "Center the magnified view"),
@@ -874,7 +1030,11 @@ class GTKApp:
 
     def status(self, msg):
         '''Show msg in the status bar (and on stdout). Safe from any thread.'''
-        print(msg)
+        print(msg, flush=True)
+        logging.getLogger('film-capture.status').log(
+            logging.WARNING if 'error' in msg.lower() or 'fail' in msg.lower()
+            else logging.INFO, msg)
+        self.last_status = msg
         def show():
             self.statusbar.pop(self.status_ctx)
             self.statusbar.push(self.status_ctx, msg)
@@ -888,12 +1048,13 @@ class GTKApp:
                 f"AF: {'on' if self.autofocus else 'off'}  |  "
                 f"Negative: {'on' if self.negative else 'off'}  |  "
                 f"EV: {'?' if self.exposure_comp is None else self.exposure_comp}  |  "
+                f"f/{'?' if self.aperture is None else self.aperture}  |  "
+                f"ISO: {'?' if self.iso is None else self.iso}  |  "
                 + ("" if self.hdmi else f"Mag: x{self.magnification}  |  ") +
                 (f"Pos: {self.zoom_pos[0]},{self.zoom_pos[1]}  |  "
                  if self.magnification > 1 else "") +
                 f"Rotation: {self.orientation * 90}\u00b0  |  "
-                + (f"View: {self.view_size[0]} \u00d7 {self.view_size[1]} px  |  "
-                   if self.view_size else "") +
+                +
                 f"Next: capture {self.capture_id:03d}, frame {self.frame_id:03d}")
         GLib.idle_add(lambda: self.state_label.set_text(text) or False)
         GLib.idle_add(self.controls.sync)
@@ -939,6 +1100,14 @@ class GTKApp:
             self.change_exposure(+1)
         elif key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
             self.change_exposure(-1)
+        elif key == Gdk.KEY_p:
+            self.change_aperture(+1)
+        elif key == Gdk.KEY_P:
+            self.change_aperture(-1)
+        elif key == Gdk.KEY_o:
+            self.change_iso(+1)
+        elif key == Gdk.KEY_O:
+            self.change_iso(-1)
         elif key == Gdk.KEY_m:
             self.step_magnification()
         elif key in self.ARROWS or key == Gdk.KEY_Home:
@@ -1151,6 +1320,10 @@ if __name__ == "__main__":
                         default='RAW',
                         help="image format requested from the camera at startup "
                              "(default: RAW; e.g. cRAW, 'RAW + L', L)")
+    parser.add_argument('--aperture', default='5.6', metavar='F',
+                        help="f-number set when the camera is opened (default: 5.6, "
+                             "the sharpest for the RF 100mm macro at 1:1; 'keep' "
+                             "leaves the camera as it is)")
     parser.add_argument('--nv2',
                         dest='do_nv2',
                         action='store_true',
@@ -1159,6 +1332,16 @@ if __name__ == "__main__":
                         help='the film directory to work in (default: the one used last time)')
     parser.add_argument('--cwd', action='store_true',
                         help='work in the current directory, not the one used last time')
+    parser.add_argument('--debug-gphoto', action='store_true',
+                        help='write libgphoto2\'s debug output to the log file too '
+                             '(large)')
+    parser.add_argument('--no-remote', dest='remote', action='store_false',
+                        help='do not listen for JSON-RPC 2.0 requests. By default the '
+                             'program can be remote controlled (for testing) through a '
+                             'Unix socket, $XDG_RUNTIME_DIR/film-capture.sock, or '
+                             '--remote-socket. See remote-client.py')
+    parser.add_argument('--remote-socket', metavar='SOCKET',
+                        help='path of the remote control socket')
     args = parser.parse_args()
 
     # Captures go to the current directory. Start in the one of last time.
@@ -1171,6 +1354,9 @@ if __name__ == "__main__":
             print(f"Working in {last} (the directory of last time; --cwd to use "
                   f"the current one)")
 
+    logfile = applog.setup(debug_gphoto=args.debug_gphoto)
+    print(f"Log file: {logfile}")
+
     # Create the GTK application
     app = GTKApp(
       first_idx = args.first_idx,
@@ -1178,7 +1364,9 @@ if __name__ == "__main__":
       device = args.device,
       do_nv2 = args.do_nv2,
       autofocus = args.autofocus,
-      image_format = args.image_format
+      image_format = args.image_format,
+      aperture = None if args.aperture == 'keep' else args.aperture,
+      remote_path = (args.remote_socket or remote.default_socket_path()) if args.remote else None
     )
 
     # Ctrl-C quits cleanly, so that the camera session gets closed

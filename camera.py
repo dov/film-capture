@@ -32,11 +32,14 @@
 ######################################################################
 
 import os
+import sys
 import queue
 import threading
 import time
 
 import io
+import logging
+import traceback
 
 import numpy as np
 from PIL import Image
@@ -53,6 +56,9 @@ AUTOFOCUS_MIN_WAIT_S = 0.5   # focusing takes at least this long to start moving
 AUTOFOCUS_STABLE_S = 0.4     # the picture must be this long stable...
 AUTOFOCUS_STABLE_FRAC = 0.04 # ...within this fraction of its sharpness
 AUTOFOCUS_BLIND_WAIT_S = 2.0 # without live view we cannot see: wait this long
+
+
+log = logging.getLogger('film-capture.camera')
 
 
 class CameraError(Exception):
@@ -84,14 +90,18 @@ def _is_stable(history):
 
 class CameraSession(threading.Thread):
     def __init__(self, live_view=True, image_format='RAW',
-                 on_frame=None, on_ready=None):
+                 on_frame=None, on_ready=None, aperture=None):
         '''live_view   : show the USB live view (calls on_frame(jpeg_bytes))
         image_format: value for the camera's "imageformat", e.g. RAW
+        aperture    : f-number to set when the camera is opened, e.g. "5.6"
+                      (None: leave it as it is)
         on_ready    : called once from the camera thread, with an error
                       string if the camera could not be opened, else None'''
         super().__init__(daemon=True, name='camera')
         self.live_view = live_view
         self.image_format = image_format
+        self.wanted_aperture = aperture
+        self.aperture_error = None  # why the wanted aperture could not be set
         self.on_frame = on_frame
         self.on_ready = on_ready
         self.commands = queue.Queue()
@@ -101,6 +111,9 @@ class CameraSession(threading.Thread):
         self._zoom_pos_applied = None
         self._pos_lock = threading.Lock()
         self.ev = None              # exposure compensation, e.g. "-0.3"
+        self.aperture = None        # f-number as the camera reports it, e.g. "4"
+        self.iso = None             # "Auto", "100", "125", ...
+        self.iso_choices = []
         self.format = None          # the image format the camera reports
         self.live_started = None    # time of the first live view frame
         self._stopping = False
@@ -139,10 +152,13 @@ class CameraSession(threading.Thread):
         try:
             self._open()
         except Exception as e:
+            log.error('Opening the camera failed: %s', e, exc_info=True)
             self._close()
             if self.on_ready:
                 self.on_ready(f'{e}')
             return
+        log.info('Camera open: format %s, EV %s, aperture %s, ISO %s',
+                 self.format, self.ev, self.aperture, self.iso)
         if self.on_ready:
             self.on_ready(None)
         try:
@@ -165,6 +181,25 @@ class CameraSession(threading.Thread):
             self.ev = self._get('exposurecompensation')
         except CameraError:
             self.ev = None
+        try:
+            self.aperture = self._get('aperture')
+        except CameraError:
+            self.aperture = None      # e.g. a lens without electronic aperture
+        if self.wanted_aperture and self.aperture != self.wanted_aperture:
+            try:
+                self._set('aperture', self.wanted_aperture)
+                self.aperture = self._get('aperture')
+            except CameraError as e:
+                # Not fatal: e.g. the camera is in a mode where it cannot be set
+                self.aperture_error = str(e)
+                log.warning('Could not set the aperture to %s: %s',
+                            self.wanted_aperture, e)
+        try:
+            w = self.cam.get_single_config('iso')
+            self.iso = w.get_value()
+            self.iso_choices = [w.get_choice(i) for i in range(w.count_choices())]
+        except gp.GPhoto2Error:
+            self.iso = None
 
     def _set_image_format(self):
         last = None
@@ -195,10 +230,16 @@ class CameraSession(threading.Thread):
                 self._idle()
                 continue
             result, error = None, None
+            t0 = time.time()
+            log.info('Command %s%r', name, args)
             try:
                 result = getattr(self, '_cmd_' + name)(*args)
+                log.info('Command %s done in %.2f s: %r', name,
+                         time.time() - t0, result)
             except Exception as e:     # reported to the caller, not fatal
                 error = e
+                log.error('Command %s failed after %.2f s: %s\n%s', name,
+                          time.time() - t0, e, traceback.format_exc())
             if done:
                 done(result, error)
 
@@ -241,6 +282,9 @@ class CameraSession(threading.Thread):
         except gp.GPhoto2Error:
             # Busy etc. while the camera is doing something else
             self._frame_errors += 1
+            if self._frame_errors in (1, 20, 200):    # not every frame
+                log.warning('Live view frame failed (%d in a row): %s',
+                            self._frame_errors, sys.exc_info()[1])
             time.sleep(0.1)
             return None
         # Live view sends empty frames for the first calls, and some junk
@@ -304,22 +348,49 @@ class CameraSession(threading.Thread):
         self._apply_zoom_pos(force=True)
         return level
 
-    def _cmd_step_ev(self, delta):
-        '''Move the exposure compensation by delta steps (1/3 EV).
-        Returns the new value, e.g. "-0.3".'''
+    def _step_choice(self, name, delta):
+        '''Move the config <name> by delta places in its list of choices
+        (clamped at the ends). Returns the new value.'''
         try:
-            w = self.cam.get_single_config('exposurecompensation')
+            w = self.cam.get_single_config(name)
             cur = w.get_value()
             choices = [w.get_choice(i) for i in range(w.count_choices())]
         except gp.GPhoto2Error as e:
-            raise CameraError(f'Cannot read the exposure compensation: {e}')
+            raise CameraError(f'Cannot read {name}: {e}')
         if cur not in choices:
-            raise CameraError(f'Unexpected exposure compensation {cur!r}')
+            raise CameraError(f'Unexpected {name} {cur!r}')
         new = choices[max(0, min(len(choices) - 1, choices.index(cur) + delta))]
         if new != cur:
-            self._set('exposurecompensation', new)
-        self.ev = new
+            self._set(name, new)
         return new
+
+    def _cmd_step_ev(self, delta):
+        '''Move the exposure compensation by delta steps (1/3 EV).
+        Returns the new value, e.g. "-0.3".'''
+        self.ev = self._step_choice('exposurecompensation', delta)
+        return self.ev
+
+    def _cmd_step_aperture(self, delta):
+        '''Move the aperture by delta steps (1/3 stop); positive = a higher
+        f-number (stopped down). Returns the new f-number, e.g. "4". The
+        camera must be in a mode where the aperture can be set (Av or M).'''
+        self.aperture = self._step_choice('aperture', delta)
+        return self.aperture
+
+    def _cmd_step_iso(self, delta):
+        '''Move the ISO delta places in the camera's list (Auto, 100, 125, ...).'''
+        self.iso = self._step_choice('iso', delta)
+        return self.iso
+
+    def _cmd_set_iso(self, value):
+        '''Set the ISO to one of the camera's choices, e.g. "Auto" or "100".'''
+        value = str(value)
+        match = [c for c in self.iso_choices if c.lower() == value.lower()]
+        if not match:
+            raise CameraError(f'ISO {value!r} is not one of {self.iso_choices}')
+        self._set('iso', match[0])
+        self.iso = match[0]
+        return self.iso
 
     def _cmd_autofocus(self):
         '''Autofocus once, and return when it seems to be done (returns the
