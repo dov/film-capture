@@ -26,7 +26,7 @@ a RAW file with a darktable sidecar, ready to develop.
 - **Scriptable**: a JSON-RPC server on a Unix socket drives everything the UI does.
   That is how the program is tested; scripts can capture, focus and move the
   magnified view. There is also an interface to a home-built slide changer
-  (`slide_controller.py`).
+  (`film_capture/slide_controller.py`).
 - **No camera model hard-coded**: what the camera can do is set by feature in a
   small TOML file.
 
@@ -35,8 +35,9 @@ a RAW file with a darktable sidecar, ready to develop.
 ```
 git clone https://github.com/dov/film-capture
 cd film-capture
-pip install --user numpy pillow gphoto2     # plus GTK 3 / GStreamer from your distribution
-python3 film-capture.py
+python3 -m venv --system-site-packages .venv   # PyGObject (GTK 3) comes from your distribution
+.venv/bin/pip install -e .
+.venv/bin/film-capture
 ```
 
 Connect a camera supported by libgphoto2 (some new cameras need a newer libgphoto2

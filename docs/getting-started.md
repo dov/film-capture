@@ -7,10 +7,12 @@
   `python3-gobject gtk3 gstreamer1-plugins-base gstreamer1-plugins-good`)
 - numpy and Pillow
 - [python-gphoto2](https://pypi.org/project/gphoto2/) and a libgphoto2 that
-  supports your camera. For a new camera that may need a newer libgphoto2 than
-  your distribution's. python-gphoto2 from pip uses the system library unless it
-  is built against another one.
-- pyserial, only for `slide_controller.py` (the slide changer)
+  supports your camera. The binary wheels on PyPI bundle their own libgphoto2,
+  which may be too old for a new camera. To use the libgphoto2 of your system, or
+  one that you built, install python-gphoto2 from source
+  (`pip install --no-binary gphoto2 gphoto2`, with `PKG_CONFIG_PATH` pointing to a
+  libgphoto2 that is not in the system's place) before installing film-capture.
+- pyserial, only for `film_capture/slide_controller.py` (the slide changer)
 - Optional: [darktable](https://www.darktable.org/) (`darktable-cli`) for
   developing, `exiftool`, and GIMP or Krita for the tools menu
 
@@ -19,9 +21,17 @@
 ```
 git clone https://github.com/dov/film-capture
 cd film-capture
-pip install --user numpy pillow gphoto2   # PyGObject from your distribution
-python3 film-capture.py
+python3 -m venv --system-site-packages .venv   # PyGObject (GTK 3) comes from your distribution
+.venv/bin/pip install -e .
+.venv/bin/film-capture
 ```
+
+The package is `film_capture` (in `src/`), and it installs two commands:
+`film-capture` (also `python3 -m film_capture`) and `film-capture-remote` (see
+[remote control](remote-control.md)). `--system-site-packages` lets the virtual
+environment use your distribution's PyGObject, which is awkward to build with pip.
+For the slide changer install with `.[slide-changer]`; for the tests,
+`.[test]` and then `pytest`.
 
 The program holds one python-gphoto2 session to the camera for the whole run, so
 no other program (including the `gphoto2` command line) can use the camera while
@@ -47,7 +57,7 @@ that) and the aperture is set to f/5.6 (`--aperture F` to change it,
 What depends on the camera is set by feature in
 `~/.config/film-capture/config.toml` (or the file named by `FILM_CAPTURE_CONFIG`),
 so that nothing is tied to a camera model. Copy
-[`config.example.toml`](../config.example.toml) and adjust it. Without a file the
+[`config.example.toml`](config.example.toml) and adjust it. Without a file the
 features are off:
 
 - `[camera]` `magnify`, `sensor_width`, `sensor_height`, `zoom_factor`: live view

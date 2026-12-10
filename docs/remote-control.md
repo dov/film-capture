@@ -18,12 +18,12 @@ Most return the state, as `get_state` does.
 Camera commands are asynchronous: call `wait_idle` after `capture`, `m`, etc.
 
 ```
-./remote-client.py get_state
-./remote-client.py capture && ./remote-client.py wait_idle timeout=60
-./remote-client.py screenshot path=/tmp/shot.png
+film-capture-remote get_state
+film-capture-remote capture && film-capture-remote wait_idle timeout=60
+film-capture-remote screenshot path=/tmp/shot.png
 ```
 
-`remote-client.py` takes `name=value` parameters (JSON values) and uses the
+`film-capture-remote` takes `name=value` parameters (JSON values) and uses the
 socket in `$FILM_CAPTURE_SOCK`, or the default one.
 
 At startup the aperture is set to f/5.6 (`--aperture F` to change it, `--aperture keep`

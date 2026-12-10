@@ -46,7 +46,7 @@ import numpy as np
 from PIL import Image
 import gphoto2 as gp
 
-from config import SENSOR_W, SENSOR_H, ZOOM_FACTOR, MAGNIFY, AF_METHOD   # config.toml
+from .config import SENSOR_W, SENSOR_H, ZOOM_FACTOR, MAGNIFY, AF_METHOD   # config.toml
 ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR
 ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR
 ZOOM_CENTER = (ZOOM_MAX_X // 2, ZOOM_MAX_Y // 2)

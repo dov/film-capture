@@ -1,7 +1,7 @@
 '''Camera features and per-camera settings, from a TOML file.
 
 The file is ~/.config/film-capture/config.toml (or the path in the environment
-variable FILM_CAPTURE_CONFIG). See config.example.toml. Without it, or for any
+variable FILM_CAPTURE_CONFIG). See docs/config.example.toml. Without it, or for any
 key that is missing, a feature is off: nothing here depends on the model of
 the camera, only on what the camera can do.
 '''

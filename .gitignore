@@ -25,3 +25,10 @@ lupch/
 my-logfile*.txt
 libgphoto2-issue-*.md
 hello-darktable.py
+
+# Build and environments
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/

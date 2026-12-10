@@ -1,5 +1,3 @@
-#!/usr/bin/python
-
 ######################################################################
 #  A program for capturing film and slides.
 #
@@ -25,20 +23,20 @@ import signal
 import datetime
 import subprocess
 import re
-from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
-from config import ZOOM_FACTOR, MAGNIFY
-from navmap import NavMap
-import histogram
-from filmroll import FilmRoll
-from imagedialog import ImageDialog
-import xmpmeta
-import filmdir
-import tools
-import remote
-import applog
+from .camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
+from .config import ZOOM_FACTOR, MAGNIFY
+from .navmap import NavMap
+from . import histogram
+from .filmroll import FilmRoll
+from .imagedialog import ImageDialog
+from . import xmpmeta
+from . import filmdir
+from . import tools
+from . import remote
+from . import applog
 import logging
-from menus import Controls
-from scrollable_image import ScrollableImage
+from .menus import Controls
+from .scrollable_image import ScrollableImage
 
 CAPTURE_LOG = 'capture_log.jsonl'
 
@@ -1045,7 +1043,7 @@ class GTKApp:
         if getattr(self, 'docs_window', None):
             self.docs_window.destroy()
             return
-        import docviewer
+        from . import docviewer
         win = docviewer.DocViewer(self.window)
         win.on_close = lambda: setattr(self, 'docs_window', None)
         self.docs_window = win
@@ -1346,7 +1344,8 @@ class GTKApp:
 
         return Gst.FlowReturn.OK
 
-if __name__ == "__main__":
+def main(argv=None):
+    '''The film-capture command.'''
     parser = argparse.ArgumentParser(description='capture film')
     parser.add_argument('--idx',
                         dest='first_idx',
@@ -1375,7 +1374,7 @@ if __name__ == "__main__":
                              "(default: RAW; e.g. cRAW, 'RAW + L', L)")
     parser.add_argument('--aperture', default='5.6', metavar='F',
                         help="f-number set when the camera is opened (default: 5.6, "
-                             "the sharpest for the RF 100mm macro at 1:1; 'keep' "
+                             "the sharpest for a macro lens at 1:1; 'keep' "
                              "leaves the camera as it is)")
     parser.add_argument('--nv2',
                         dest='do_nv2',
@@ -1392,10 +1391,10 @@ if __name__ == "__main__":
                         help='do not listen for JSON-RPC 2.0 requests. By default the '
                              'program can be remote controlled (for testing) through a '
                              'Unix socket, $XDG_RUNTIME_DIR/film-capture.sock, or '
-                             '--remote-socket. See remote-client.py')
+                             '--remote-socket. See film-capture-remote')
     parser.add_argument('--remote-socket', metavar='SOCKET',
                         help='path of the remote control socket')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Captures go to the current directory. Start in the one of last time.
     if args.directory:
@@ -1431,3 +1430,7 @@ if __name__ == "__main__":
     finally:
         # Close the camera session, which also ends the camera's live view
         app.session.stop()
+
+
+if __name__ == "__main__":
+    main()

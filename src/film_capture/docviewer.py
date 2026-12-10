@@ -17,7 +17,9 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gtk, Gdk, Pango
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# The documentation is in the source tree (README.md and docs/), two levels
+# above the package: src/film_capture/ -> the repository.
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PAGES = [('Overview', 'README.md'),
          ('Getting started', 'docs/getting-started.md'),
          ('Using film-capture', 'docs/usage.md'),
@@ -78,10 +80,11 @@ class DocViewer(Gtk.Window):
 
     def show_page(self, path):
         try:
-            with open(os.path.join(HERE, path), encoding='utf-8') as f:
+            with open(os.path.join(ROOT, path), encoding='utf-8') as f:
                 text = f.read()
         except OSError as e:
-            text = f'Cannot read {path}: {e}'
+            text = (f'The documentation is not installed ({path}: {e.strerror}).\n\n'
+                    'Read it at https://github.com/dov/film-capture/tree/main/docs')
         self.current = path
         buf = self.view.get_buffer()
         buf.set_text('')

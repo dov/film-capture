@@ -26,7 +26,7 @@ camera's embedded JPEG) stays unrotated.
 
 If darktable does not know the black level and white balance of a camera, it
 develops the raw files white. Set `[darktable.rawprepare]` in `config.toml` (see
-`config.example.toml`) and a sidecar that has no edits of yours gets basic edits
+`docs/config.example.toml`) and a sidecar that has no edits of yours gets basic edits
 too: the black level, the as-shot white balance and an automatic exposure. They are
 written when the image is captured and by `D`, and they are the same edits that
 the developed view and the exports use. A sidecar that already has other edits is

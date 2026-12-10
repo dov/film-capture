@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "film-capture"
+version = "0.1.0"
+description = "Digitize slides and negatives with a gphoto2-supported camera"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Dov Grobgeld" }]
+keywords = ["film", "slides", "negatives", "scanning", "gphoto2", "darktable"]
+classifiers = [
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: Capture :: Digital Camera",
+]
+dependencies = [
+    "numpy",
+    "pillow",
+    "gphoto2",
+    "PyGObject",
+]
+
+[project.optional-dependencies]
+slide-changer = ["pyserial"]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/dov/film-capture"
+
+[project.scripts]
+film-capture = "film_capture.app:main"
+film-capture-remote = "film_capture.remote_client:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

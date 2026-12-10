@@ -10,9 +10,9 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
-from scrollable_image import ScrollableImage
+from .scrollable_image import ScrollableImage
 
-import xmpmeta
+from . import xmpmeta
 
 WINDOW_W, WINDOW_H = 1200, 720   # first size of the window
 PANEL_W = 340                    # width of the info panel

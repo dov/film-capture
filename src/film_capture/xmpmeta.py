@@ -24,7 +24,7 @@ import struct
 import subprocess
 import tempfile
 
-import config
+from . import config
 
 NEGATIVE_TAG = 'negative'
 ROTATION_TAGS = {1: 'rot90', 2: 'rot180', 3: 'rot270'}   # counter clockwise

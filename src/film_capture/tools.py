@@ -27,7 +27,7 @@ import subprocess
 import struct
 import tempfile
 
-import xmpmeta
+from . import xmpmeta
 
 CONFIG = os.path.join(os.path.expanduser('~'), '.config', 'film-capture', 'tools.json')
 CACHE = os.path.join(os.path.expanduser('~'), '.cache', 'film-capture', 'darktable')
@@ -138,7 +138,7 @@ def prepare(tool, path, rotation=0, status=lambda m: None):
 
 DEVELOP_VERSION = 3          # change when the way of developing changes (the cache is stale)
 
-from xmpmeta import baseline_modules, RAWPREPARE, AUTO_EXPOSURE   # noqa: F401
+from .xmpmeta import baseline_modules, RAWPREPARE, AUTO_EXPOSURE   # noqa: F401
 
 
 def develop(path, kind, status=lambda m: None):

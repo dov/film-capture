@@ -17,7 +17,7 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gtk, Gdk
 
-from camera import SENSOR_W, SENSOR_H, ZOOM_FACTOR, ZOOM_MAX_X, ZOOM_MAX_Y
+from .camera import SENSOR_W, SENSOR_H, ZOOM_FACTOR, ZOOM_MAX_X, ZOOM_MAX_Y
 
 CROP_W = SENSOR_W // ZOOM_FACTOR
 CROP_H = SENSOR_H // ZOOM_FACTOR
