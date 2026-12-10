@@ -33,6 +33,11 @@ SENSOR_H = int(camera.get('sensor_height', 4000))
 ZOOM_FACTOR = int(camera.get('zoom_factor', 5))
 MAGNIFY = bool(camera.get('magnify', False))
 
+# The camera's autofocus area, by the name of its choice in the libgphoto2
+# config entry "afmethod" (e.g. "WholeAreaAF"; the choices are logged when
+# the camera is opened). None leaves the camera as it is.
+AF_METHOD = camera.get('af_method')
+
 # For raw files that darktable does not know yet (it develops them white):
 # the black level and active area to develop them with. None if not given.
 rawprepare = _data.get('darktable', {}).get('rawprepare')

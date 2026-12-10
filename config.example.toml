@@ -10,6 +10,11 @@ sensor_width = 6000       # sensor size in pixels; positions are in these
 sensor_height = 4000
 zoom_factor = 5           # the crop is sensor / zoom_factor (5 = 1:1 pixels)
 
+# The autofocus area, if the camera has the libgphoto2 config "afmethod". For
+# slides the whole frame is usually better than a small spot in the center. The
+# choices the camera offers are written to the log when the camera is opened.
+# af_method = "WholeAreaAF"
+
 # Only for raw files that darktable does not know yet (it develops them
 # white). Remove the section if darktable handles your camera.
 [darktable.rawprepare]

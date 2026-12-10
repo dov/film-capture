@@ -46,10 +46,11 @@ import numpy as np
 from PIL import Image
 import gphoto2 as gp
 
-from config import SENSOR_W, SENSOR_H, ZOOM_FACTOR, MAGNIFY   # from config.toml
+from config import SENSOR_W, SENSOR_H, ZOOM_FACTOR, MAGNIFY, AF_METHOD   # config.toml
 ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR
 ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR
 ZOOM_CENTER = (ZOOM_MAX_X // 2, ZOOM_MAX_Y // 2)
+CAPTURE_MAX_WAIT_S = 30      # wait this long for the camera to report the picture
 LIVE_VIEW_SETTLE_S = 0.6     # min time from first frame to the zoom command
 AUTOFOCUS_MAX_WAIT_S = 5     # give up waiting for the camera to finish focusing
 AUTOFOCUS_MIN_WAIT_S = 0.5   # focusing takes at least this long to start moving
@@ -199,6 +200,14 @@ class CameraSession(threading.Thread):
         except CameraError as e:
             self.format = None
             log.warning('Not setting the image format: %s', e)
+        if AF_METHOD:
+            try:
+                w = self.cam.get_single_config('afmethod')
+                log.info('AF method choices: %s',
+                         [w.get_choice(i) for i in range(w.count_choices())])
+                self._set('afmethod', AF_METHOD)
+            except (gp.GPhoto2Error, CameraError) as e:
+                log.warning('Not setting the AF method to %s: %s', AF_METHOD, e)
         try:
             self.ev = self._get('exposurecompensation')
         except CameraError:
@@ -448,6 +457,34 @@ class CameraSession(threading.Thread):
             pass
         return time.time() - t0
 
+    def _take_picture(self):
+        '''Release the shutter and return the CameraFilePath of the picture.
+
+        libgphoto2's capture() half-presses WITH autofocus first, and refuses
+        to take the picture ("Auto-Focus failed, could not capture", seen as
+        "[-1] Unspecified error") when the camera cannot focus, even when the
+        program did not ask for autofocus. The program does its own focusing
+        (_cmd_autofocus), so on Canon EOS cameras the shutter is released
+        with the camera's autofocus disabled ("Press Full MF"), and the
+        picture is waited for as an event. Other cameras use capture().'''
+        try:
+            self.cam.get_single_config('eosremoterelease')
+        except gp.GPhoto2Error:
+            return self.cam.capture(gp.GP_CAPTURE_IMAGE)
+        self._drain(0)
+        self._set('eosremoterelease', 'Press Full MF')
+        try:
+            self._set('eosremoterelease', 'Release')
+        except CameraError as e:
+            log.warning('Releasing the shutter failed: %s', e)
+        deadline = time.time() + CAPTURE_MAX_WAIT_S
+        while time.time() < deadline:
+            ev_type, data = self.cam.wait_for_event(500)
+            if ev_type == gp.GP_EVENT_FILE_ADDED:
+                return data
+        raise CameraError(f'The camera did not report a picture within '
+                          f'{CAPTURE_MAX_WAIT_S} s')
+
     def _cmd_capture(self, stem, autofocus=False):
         '''Take a picture, download it to <stem>.<extension of the camera
         file> and delete it from the card.
@@ -457,7 +494,7 @@ class CameraSession(threading.Thread):
             if autofocus:
                 self._cmd_autofocus()
             try:
-                path = self.cam.capture(gp.GP_CAPTURE_IMAGE)
+                path = self._take_picture()
             except gp.GPhoto2Error as e:
                 raise CameraError(f'Capture failed: {e}')
             camera_path = f'{path.folder}/{path.name}'

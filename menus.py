@@ -77,7 +77,7 @@ class Controls:
         ]))
         bar.append(self.menu('_Edit', [
             ('_Capture', 'c', a.capture_frame),
-            ('_Autofocus once', 'F', a.autofocus_frame),
+            ('_Focus', 'F', a.autofocus_frame),
             ('Autofocus _before every capture', 'a', None, 'autofocus'),
             None,
             ('_Negative', 'n', None, 'negative'),
@@ -154,9 +154,9 @@ class Controls:
 
         push('Capture', 'Capture a photo (c)', a.capture_frame,
              ('camera-photo', 'camera-photo-symbolic'))
-        push('Autofocus', 'Autofocus once (F)', a.autofocus_frame,
+        push('Focus', 'Focus once (F)', a.autofocus_frame,
              ('view-fullscreen', 'zoom-fit-best'))
-        toggle('AF each', 'Autofocus before every capture (a)', 'autofocus')
+        toggle('Autofocus', 'Focus automatically before every capture (a)', 'autofocus')
         sep()
         toggle('Negative', 'Toggle negative / positive (n)', 'negative',
                ('edit-invert', 'image-x-generic'))

@@ -585,9 +585,9 @@ class GTKApp:
         self.run_camera('set_iso', str(value), ok=done)
 
     def autofocus_frame(self):
-        self.status("Autofocusing...")
+        self.status("Focusing...")
         self.run_camera('autofocus',
-                        ok=lambda secs: self.status(f"Autofocus done ({secs:.1f} s)"))
+                        ok=lambda secs: self.status(f"Focus done ({secs:.1f} s)"))
 
     def capture_frame(self):
         if self.camera_busy:
@@ -1021,7 +1021,7 @@ class GTKApp:
         ("F1", "Show this help"),
         ("Space", "Save the current frame as PNG (frame_NNN.png)"),
         ("a", "Toggle autofocus before every capture"),
-        ("F (shift+f)", "Autofocus once"),
+        ("F (shift+f)", "Focus once"),
         ("+ / -", "Exposure compensation up / down (also on the numeric keypad)"),
         ("p / P (shift+p)", "Aperture: stop down (higher f-number) / open up"),
         ("o / O (shift+o)", "ISO up / down (Auto, 100, 125, ...)"),
@@ -1081,7 +1081,7 @@ class GTKApp:
     def update_state(self):
         '''Show the toggles and counters in the right part of the status bar.'''
         text = (("HDMI  |  " if self.hdmi else "") +
-                f"AF: {'on' if self.autofocus else 'off'}  |  "
+                f"Autofocus: {'on' if self.autofocus else 'off'}  |  "
                 f"Negative: {'on' if self.negative else 'off'}  |  "
                 f"EV: {'?' if self.exposure_comp is None else self.exposure_comp}  |  "
                 f"Last shutter: {self.shutter_text()}  |  "
