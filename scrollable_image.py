@@ -61,6 +61,7 @@ class ScrollableImage(Gtk.Overlay):
         self.offset = [0.0, 0.0]  # screen position of image origin
         self._fit_mode = True     # refit on resize until the user zooms
         self._drag = None
+        self._live = False
         self.last_pos = (0, 0)
         self.area.set_can_focus(True)
         self.area.add_events(Gdk.EventMask.SCROLL_MASK
@@ -95,6 +96,9 @@ class ScrollableImage(Gtk.Overlay):
                 and pixbuf.get_width() == self.pixbuf.get_width()
                 and pixbuf.get_height() == self.pixbuf.get_height())
         self.pixbuf = pixbuf
+        # Live updates (keep_view) use the cheap bilinear filter when scaling
+        # down: FILTER_BEST costs ~70 ms per frame and pegs the GTK thread.
+        self._live = keep_view
         self._surface = self._make_surface(pixbuf) if pixbuf else None
         if not same:
             self._fit_mode = True
@@ -236,6 +240,7 @@ class ScrollableImage(Gtk.Overlay):
         cr.set_source_surface(self._surface, 0, 0)
         pat = cr.get_source()
         pat.set_filter(cairo.FILTER_NEAREST if self.zoom >= 1.0
+                       else cairo.FILTER_BILINEAR if self._live
                        else cairo.FILTER_BEST)
         # EXTEND_NONE avoids smeared edges when zoomed in.
         pat.set_extend(cairo.EXTEND_NONE)
