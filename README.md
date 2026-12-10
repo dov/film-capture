@@ -10,13 +10,50 @@ A project for capturing film and slides.
 - capture RAW through gphoto
 - develop by darktable
 
+# Requirements and install
+
+- Python 3.11 or newer, on Linux
+- GTK 3 and GStreamer with their python bindings (PyGObject; on Fedora
+  `python3-gobject gtk3 gstreamer1-plugins-base gstreamer1-plugins-good`)
+- numpy and Pillow
+- [python-gphoto2](https://pypi.org/project/gphoto2/) and a libgphoto2 that
+  supports your camera. For a new camera that may need a newer libgphoto2 than
+  your distribution's. python-gphoto2 from pip uses the system library unless
+  it is built against another one
+- pyserial, only for `slide_controller.py` (the slide changer)
+- Optional: [darktable](https://www.darktable.org/) (`darktable-cli`) for
+  developing, `exiftool`, and GIMP or Krita for the tools menu
+
+```
+git clone https://github.com/dov/film-capture
+cd film-capture
+pip install --user numpy pillow gphoto2   # PyGObject from your distribution
+python3 film-capture.py
+```
+
+# Configuration
+
+What depends on the camera is set by feature in
+`~/.config/film-capture/config.toml` (or the file named by `FILM_CAPTURE_CONFIG`),
+so that nothing is tied to a camera model. Copy `config.example.toml` and adjust
+it. Without a file the features are off:
+
+- `[camera]` `magnify`, `sensor_width`, `sensor_height`, `zoom_factor`: live view
+  magnification (a crop of the sensor that the camera can move).
+- `[darktable.rawprepare]` `black_level`, `white_level`, `active_left`,
+  `active_top`: for raw files that darktable does not know yet.
+
+# License
+
+GPL-3.0-or-later, see `LICENSE`.
+
 # Running
 
 ```
 python film-capture.py [options]
 ```
 
-Only system python and its GTK 3 / GStreamer bindings are needed.
+See Requirements and install, and Configuration, below.
 
 # Preview and capture
 
@@ -25,8 +62,8 @@ holds one python-gphoto2 session to the camera for the whole run, which is also
 used for capture, autofocus and exposure compensation. At startup the camera is
 asked to shoot RAW (`--image-format` changes that). Live view magnification
 (`m`: x1 / x5) is a real crop of the sensor: at x5 it is 1:1 with the sensor
-pixels (1392 of 6960). The camera also accepts x10 over USB, but shows the same
-view as x5.
+pixels. It is a camera feature that is switched on in `config.toml` (see
+Configuration); the camera may accept other zoom levels, but show the same view.
 While magnified, a small map in the status bar shows the whole picture (as it was
 at x1) with a yellow square for the current view. Drag the square, or click
 elsewhere on the map, to move the view; the arrow keys and Home do the same.
@@ -62,8 +99,8 @@ rewrote), and then opens darktable. darktable only reads a sidecar when it impor
 the image, and writes its own state back to it; so for an image that is already in
 its library, close darktable, press `D` here, and use "load sidecar file" on the
 image in the lighttable (or remove it from the library and import it again).
-darktable 5.6 develops the raw files of the the camera white (it has the wrong black level),
-so a sidecar that has no edits of the user's gets basic edits too (black level, as-shot
+Some cameras are not known to darktable, which develops their raw files white (it has the
+wrong black level; see Configuration), so a sidecar that has no edits of the user's gets basic edits too (black level, as-shot
 white balance, automatic exposure), written when the image is captured and by `D`
 (which does it for the raw files of the whole directory). They are the same edits that
 the developed view and the exports use. A sidecar that already has other edits is not
@@ -100,12 +137,13 @@ stack > load sidecar file), since darktable only reads it on import.
 
 The tools are in `~/.config/film-capture/tools.json` (darktable, GIMP and Krita if
 installed, without a file). Each has a `source`: `raw` (the captured file),
-`preview` (the camera's full size JPEG embedded in the raw file, 6960x4640) or
+`preview` (the camera's full size JPEG embedded in the raw file) or
 `export` (a 16 bit TIFF developed by `darktable-cli` with the sidecar's edits including the rotation,
 kept in `exports/` of the film directory, made again when the edits change).
 
-darktable 5.6 does not know the black level and white balance of the the camera, and develops its raw files white. So an image is developed from a temporary
-copy of its sidecar to which the missing basics are added (black level 512, the
+If darktable does not know the black level and white balance of a camera, it develops
+the raw files white. So when `[darktable.rawprepare]` is set in `config.toml`, an image is
+developed from a temporary copy of its sidecar to which the missing basics are added (the black level, the
 as-shot white balance, automatic exposure) unless the sidecar has its own edit of
 those modules; the real sidecar is not changed. The black level was found by
 comparing with the camera's JPEG, so colors can be slightly off.
@@ -139,8 +177,9 @@ The program starts in the directory that was in use last time (kept in
 `--hdmi` uses the HDMI capture dongle for the preview instead (1920x1080, but no
 magnification). The camera session is the same, but live view is never started.
 
-Unzoomed USB live view frames are only 960x640 (zoomed: 1392x928). The camera
-does that for every program, including EOS Utility.
+Unzoomed USB live view frames are small (960x640 on the camera this was
+developed with); the camera does that for every program, including its own
+software.
 
 # Subgoals
 

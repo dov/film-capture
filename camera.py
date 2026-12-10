@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 ######################################################################
-#  the camera control through python-gphoto2, with ONE
-#  session that is held open for the whole run.
+#  Camera control through python-gphoto2, with ONE session that is held
+#  open for the whole run.
 #
 #  Everything that touches the camera happens in a single thread
 #  (CameraSession). Other threads send it commands with submit().
 #  While the session is open no other process (e.g. the gphoto2
 #  command line) can use the camera.
 #
-#  What was found to work on this camera (libgphoto2 2.5.34.1 with the
-#  0xc1b6 patch, installed in /usr/local/lib64):
+#  What was found to work (on a recent Canon EOS with libgphoto2 2.5.34;
+#  the camera features are set in config.toml, see config.py):
 #
 #   - Live view over USB is started by the first capture_preview().
-#     Unzoomed frames are 960x640, zoomed ones 1392x928.
+#     Unzoomed frames are small (960x640), zoomed ones are 1:1 crops.
 #   - eoszoom (PTP Zoom, 0x9158) gives the camera's live view
 #     magnification (1, 5, 10). It must not be sent within ~0.5 s of
 #     live view starting, or the camera answers Device Busy (0x2019).
 #   - eoszoomposition ("x,y") moves the magnified view, like the joystick
 #     on the camera. x,y is the top-left corner of the crop in SENSOR
-#     pixels (6960x4640 on the the camera), so it ranges over
-#     0..5568, 0..3712 for the 1392x928 crop. The camera clamps
+#     pixels (sensor_width x sensor_height in config.toml), so it ranges
+#     over 0..W-W/zoom_factor, 0..H-H/zoom_factor. The camera clamps
 #     values outside that. (Measured by locating the zoomed frame in the
 #     unzoomed one.)
 #   - A capture inside the live view session works, and the camera
@@ -46,10 +46,9 @@ import numpy as np
 from PIL import Image
 import gphoto2 as gp
 
-SENSOR_W, SENSOR_H = 6960, 4640          # the camera
-ZOOM_FACTOR = 5                          # what the camera shows above x1
-ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR     # 5568
-ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR     # 3712
+from config import SENSOR_W, SENSOR_H, ZOOM_FACTOR, MAGNIFY   # from config.toml
+ZOOM_MAX_X = SENSOR_W - SENSOR_W // ZOOM_FACTOR
+ZOOM_MAX_Y = SENSOR_H - SENSOR_H // ZOOM_FACTOR
 ZOOM_CENTER = (ZOOM_MAX_X // 2, ZOOM_MAX_Y // 2)
 LIVE_VIEW_SETTLE_S = 0.6     # min time from first frame to the zoom command
 AUTOFOCUS_MAX_WAIT_S = 5     # give up waiting for the camera to finish focusing
@@ -358,7 +357,7 @@ class CameraSession(threading.Thread):
     # Commands (run in the camera thread)
     # ---------------------------------------------------------------
     def _cmd_set_zoom(self, level):
-        '''Live view magnification: 1, 5 or 10.'''
+        '''Live view magnification: 1 or the configured zoom factor.'''
         if not self.live_view:
             raise CameraError('Magnification needs the USB live view')
         # Zoom right after live view started gets Device Busy

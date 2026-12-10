@@ -94,7 +94,7 @@ def _newer(target, *sources):
 
 def embedded_jpeg(path):
     '''The bytes of the biggest JPEG in a raw file: the camera's full size
-    one (JpgFromRaw, 6960x4640 for the the camera) or else the preview.'''
+    one (JpgFromRaw, the camera's full size JPEG) or else the preview.'''
     for tag in ('-JpgFromRaw', '-PreviewImage'):
         try:
             data = subprocess.run(['exiftool', '-b', tag, path],

@@ -24,6 +24,8 @@ import struct
 import subprocess
 import tempfile
 
+import config
+
 NEGATIVE_TAG = 'negative'
 ROTATION_TAGS = {1: 'rot90', 2: 'rot180', 3: 'rot270'}   # counter clockwise
 # darktable's flip module takes an orientation number (a bit set: 1 = flip
@@ -403,22 +405,22 @@ def _add_modules(ET, root, modules):
     return holder, added
 
 
-# darktable 5.6 does not know the black level and the white balance of the
-# the camera, and develops its raw files white (the black frame of
-# a slide comes out white too). Without edits of these modules in the
-# sidecar, they are added to the temporary sidecar that an image is
-# developed with. The black level (512 of 14 bits) was found by comparing the
-# colors with those of the JPEG that the camera makes; the active area
-# (72, 38) is from darktable's own history of such a file.
+# darktable may not know the black level and the white balance of a new
+# camera, and develop its raw files white (the black frame of a slide comes
+# out white too). Without edits of these modules in the sidecar, they are
+# added to the temporary sidecar that an image is developed with. The black
+# level is given in config.toml ([darktable.rawprepare]); one way to find it
+# is to compare the colors with those of the JPEG that the camera makes.
 def _rawprepare(left, top, black, white):
     return ('rawprepare', 2, (struct.pack('<iiii', left, top, 0, 0) +
                               struct.pack('<HHHHH', black, black, black, black, white) +
                               bytes(6)).hex())
 
 
-RAWPREPARE = {
-    'the camera': _rawprepare(72, 38, 512, 16383),
-}
+_rp = config.rawprepare
+RAWPREPARE = (_rawprepare(_rp.get('active_left', 0), _rp.get('active_top', 0),
+                          _rp.get('black_level', 0), _rp.get('white_level', 16383))
+              if _rp else None)
 # exposure in the automatic mode, which puts the brightest 1 % of the picture
 # at -1 EV (mode 1, black -0.000244, exposure (computed), percentile 99,
 # target level -1 EV, compensate the exposure bias)
@@ -436,8 +438,8 @@ def baseline_modules(path):
         info = json.loads(r.stdout.decode('utf-8', 'replace'))[0]
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         info = {}
-    if info.get('Model') in RAWPREPARE:
-        modules.append(RAWPREPARE[info['Model']])
+    if RAWPREPARE:
+        modules.append(RAWPREPARE)
     try:
         red, g1, g2, blue = [int(v) for v in str(info['WB_RGGBLevelsAsShot']).split()]
         g = (g1 + g2) / 2
@@ -453,7 +455,7 @@ RAW_EXTENSIONS = ('.cr3', '.cr2')
 
 
 def ensure_baseline(sidecar, path):
-    '''darktable 5.6 develops the raw files of the the camera
+    '''darktable may develop raw files of a camera that it does not know
     white (see baseline_modules()), so a sidecar that holds no edits (nothing
     but our rotation) gets the basic edits that make it come out right. A
     sidecar with other edits (the user's own) is left as it is. Returns True

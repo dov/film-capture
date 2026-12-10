@@ -26,6 +26,7 @@ import datetime
 import subprocess
 import re
 from camera import CameraSession, ZOOM_CENTER, ZOOM_MAX_X, ZOOM_MAX_Y
+from config import ZOOM_FACTOR, MAGNIFY
 from navmap import NavMap
 import histogram
 from filmroll import FilmRoll
@@ -128,7 +129,7 @@ def image_size(path):
 
 
 def size_text(size, orientation=0):
-    '''"6960 x 4640 px", as the image is shown (swapped if turned a quarter).'''
+    '''"6000 x 4000 px", as the image is shown (swapped if turned a quarter).'''
     if not size:
         return ''
     w, h = size if orientation % 2 == 0 else size[::-1]
@@ -136,10 +137,9 @@ def size_text(size, orientation=0):
 
 
 class GTKApp:
-    # The camera's zoom command accepts 5 and 10, but ON THIS CAMERA BOTH GIVE
-    # THE SAME VIEW: a 1392x928 crop, which is 1:1 with the 6960x4640 sensor
-    # (6960 / 1392 = 5). So x10 is left out.
-    MAGNIFICATIONS = [1, 5]
+    # x1 and the configured zoom factor (config.toml). The camera's zoom
+    # command may accept more, but they can show the same view.
+    MAGNIFICATIONS = [1, ZOOM_FACTOR]
 
     def __init__(self,
                  first_idx = 0,
@@ -512,6 +512,9 @@ class GTKApp:
     def step_magnification(self):
         if self.hdmi:
             self.status("Magnification needs the USB live view (not with --hdmi)")
+            return
+        if not MAGNIFY:
+            self.status("Magnification is off: set magnify = true in config.toml")
             return
         i = self.MAGNIFICATIONS.index(self.magnification)
         new = self.MAGNIFICATIONS[(i + 1) % len(self.MAGNIFICATIONS)]

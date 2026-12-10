@@ -209,7 +209,7 @@ class ImageDialog(Gtk.Window):
             self.show_picture()
 
     def dims(self, size):
-        '''"6960 \u00d7 4640 px" for a (width, height), as it is shown (swapped if
+        '''"6000 \u00d7 4000 px" for a (width, height), as it is shown (swapped if
         the picture is turned a quarter); '' for None.'''
         if not size:
             return ''
