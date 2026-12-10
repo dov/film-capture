@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+
+# Editor backups and lock files
+*~
+\#*\#
+.#*
+
+# Captured and developed film data
+*.CR3
+*.CR3.xmp
+*.xmp
+capture_*.jpg
+preview_*.jpg
+frame*.jpg
+frame*.png
+capture_log.jsonl
+film.json
+exports/
+scan-developed/
+lupch/
+
+# Logs and scratch
+my-logfile*.txt
+libgphoto2-issue-*.md
+hello-darktable.py
