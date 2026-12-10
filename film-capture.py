@@ -37,16 +37,15 @@ import remote
 import applog
 import logging
 from menus import Controls
+from scrollable_image import ScrollableImage
 
 CAPTURE_LOG = 'capture_log.jsonl'
 
-os.environ['GI_TYPELIB_PATH'] = '/home/dov/github/giv-widgets/'
 
-gi.require_version('Giv', '1.0')
 gi.require_version('Gst', '1.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gst, GdkPixbuf, GLib, Giv, Gtk, Gdk, Pango, Gio
+from gi.repository import Gst, GdkPixbuf, GLib, Gtk, Gdk, Pango, Gio
 
 def find_video_device(name='USB Video'):
     """Find the /dev/videoN capture node of the camera called `name`."""
@@ -182,8 +181,8 @@ class GTKApp:
         self.orientation = 0
         self.negative = False
 
-        # Create a GTK DrawingArea widget
-        self.giv = Giv.ImageViewer.new_from_file('frame_0000.png')
+        # The image viewer (wheel zoom, drag pan, pixel peeking)
+        self.giv = ScrollableImage()
 
         # Layout: image viewer above a status bar
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -192,6 +191,14 @@ class GTKApp:
         self.controls = Controls(self)
         vbox.pack_start(self.controls.menubar, False, False, 0)
         vbox.pack_start(self.controls.toolbar, False, False, 0)
+        # A red banner that stays up while there is no camera
+        self.camera_bar = Gtk.InfoBar()
+        self.camera_bar.set_message_type(Gtk.MessageType.ERROR)
+        self.camera_bar_label = Gtk.Label(xalign=0)
+        self.camera_bar.get_content_area().add(self.camera_bar_label)
+        self.camera_bar_label.show()
+        self.camera_bar.set_no_show_all(True)
+        vbox.pack_start(self.camera_bar, False, False, 0)
         # The viewer, with the roll of captured images to its right
         self.roll = FilmRoll(on_open=self.open_image, on_menu=self.show_roll_menu)
         self.roll_data = {}         # path -> what the roll needs to redraw an image
@@ -199,7 +206,14 @@ class GTKApp:
         self.roll_history = 0       # earlier captures put in the roll so far
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         hbox.pack_start(self.giv, True, True, 0)
-        hbox.pack_start(self.roll, False, False, 0)
+        roll_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.dir_label = Gtk.Label()
+        self.dir_label.set_ellipsize(Pango.EllipsizeMode.START)
+        self.dir_label.set_margin_top(6)
+        self.dir_label.set_margin_bottom(4)
+        roll_box.pack_start(self.dir_label, False, False, 0)
+        roll_box.pack_start(self.roll, True, True, 0)
+        hbox.pack_start(roll_box, False, False, 0)
         vbox.pack_start(hbox, True, True, 0)
         sbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.statusbar = Gtk.Statusbar()
@@ -352,6 +366,7 @@ class GTKApp:
             'exposure_comp': self.exposure_comp,
             'aperture': self.aperture,
             'iso': self.iso,
+            'shutter': self.session.shutter,
             'iso_choices': self.session.iso_choices,
             'orientation': self.orientation,
             'view_size': list(self.view_size) if self.view_size else None,
@@ -407,6 +422,11 @@ class GTKApp:
         def ready():
             if error:
                 self.status(f"Camera error: {error}")
+                self.camera_bar_label.set_text(
+                    f"No camera: {error}. Connect and switch on the camera, "
+                    "then restart.")
+                self.camera_bar.show()
+                self.ping()
             else:
                 self.exposure_comp = self.session.ev
                 self.aperture = self.session.aperture
@@ -420,6 +440,14 @@ class GTKApp:
             return False
         GLib.idle_add(ready)
 
+    def ping(self):
+        '''Make a warning sound.'''
+        try:
+            subprocess.Popen(['canberra-gtk-play', '-i', 'dialog-warning'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            Gdk.beep()
+
     def run_camera(self, name, *args, ok=None, fail=None):
         '''Run a command in the camera thread. One at a time. ok(result) is
         called in the GTK thread when it succeeded. Errors go to the status bar,
@@ -429,6 +457,7 @@ class GTKApp:
             return False
         if not self.session.is_alive():
             self.status("The camera is not available")
+            self.ping()
             return False
         self.camera_busy = True
 
@@ -580,12 +609,14 @@ class GTKApp:
         t0 = time.time()
 
         def done(result):
-            local, camera_path = result
+            local, camera_path, shutter = result
+            self.update_state()
             self.log_event(event='done', preview=preview_filename,
                            target=str(local), camera_path=camera_path,
-                           downloaded=True)
-            self.status(f"Captured {camera_path} -> {local} "
-                        f"({time.time() - t0:.1f} s)")
+                           downloaded=True, shutter=shutter,
+                           aperture=self.aperture, iso=self.iso)
+            self.status(f"Captured {camera_path} -> {local} at {shutter} s, "
+                        f"f/{self.aperture}, ISO {self.iso} ({time.time() - t0:.1f} s)")
             self.add_to_roll(os.path.abspath(local), os.path.abspath(preview_filename),
                              negative, orientation)
         def fail(error):
@@ -621,6 +652,9 @@ class GTKApp:
         number of the next capture.'''
         cwd = os.getcwd()
         self.window.set_title(f"Film capture - {cwd}")
+        self.dir_label.set_markup(
+            f"<b>{GLib.markup_escape_text(os.path.basename(cwd))}</b>")
+        self.dir_label.set_tooltip_text(cwd)
         filmdir.save_last_directory(cwd)
         self.roll.clear()
         self.roll_data = {}
@@ -1043,11 +1077,11 @@ class GTKApp:
 
     def update_state(self):
         '''Show the toggles and counters in the right part of the status bar.'''
-        text = (f"Dir: {os.path.basename(os.getcwd())}  |  "
-                f"{'HDMI' if self.hdmi else 'Live view'}  |  "
+        text = (("HDMI  |  " if self.hdmi else "") +
                 f"AF: {'on' if self.autofocus else 'off'}  |  "
                 f"Negative: {'on' if self.negative else 'off'}  |  "
                 f"EV: {'?' if self.exposure_comp is None else self.exposure_comp}  |  "
+                f"Last shutter: {self.shutter_text()}  |  "
                 f"f/{'?' if self.aperture is None else self.aperture}  |  "
                 f"ISO: {'?' if self.iso is None else self.iso}  |  "
                 + ("" if self.hdmi else f"Mag: x{self.magnification}  |  ") +
@@ -1059,6 +1093,11 @@ class GTKApp:
         GLib.idle_add(lambda: self.state_label.set_text(text) or False)
         GLib.idle_add(self.controls.sync)
         GLib.idle_add(self.refresh_navmap)
+
+    def shutter_text(self):
+        '''The shutter speed of the last capture (from its EXIF).'''
+        s = self.session.shutter if hasattr(self, 'session') else None
+        return '?' if s is None else (s if '/' in s or s.endswith('"') else f"{s} s")
 
     def refresh_navmap(self):
         show = not self.hdmi and self.magnification > 1
@@ -1136,7 +1175,7 @@ class GTKApp:
         else:
             handled = False
         self.update_state()
-        # Returning True stops the event here, so the focused giv widget
+        # Returning True stops the event here, so the focused image widget
         # never sees keys that the application has handled.
         return handled
 
@@ -1248,7 +1287,7 @@ class GTKApp:
         if size != self.view_size:
             self.view_size = size
             self.update_state()
-        self.giv.set_image(pixbuf)
+        self.giv.set_pixbuf(pixbuf, keep_view=True)
         return False
 
     def make_pixbuf(self, frame_data, negative=None, orientation=None):

@@ -5,27 +5,18 @@ A project for capturing film and slides.
 # Goal
 
 - Written in python
-- Image display by gir binding to the giv image viewer
+- Image display by `ScrollableImage` (scrollable_image.py), a pure python GTK widget with wheel zoom and pixel peeking
 - Preview through hdmi captured by an HDMI to USB dongle, and by gstreamer.
 - capture RAW through gphoto
 - develop by darktable
 
 # Running
 
-Use the wrapper script:
-
 ```
-./run-film-capture.sh [film-capture.py options]
+python film-capture.py [options]
 ```
 
-It sets `GI_TYPELIB_PATH` and `LD_LIBRARY_PATH` so Python can find the Giv
-typelib and `libgiv.so` (default `/home/dov/github/giv-widgets`), then runs
-`film-capture.py`. Without them, `film-capture.py` fails with
-`Failed to load shared library 'libgiv.so'`. To use a different Giv build:
-
-```
-GIV_DIR=/other/path ./run-film-capture.sh
-```
+Only system python and its GTK 3 / GStreamer bindings are needed.
 
 # Preview and capture
 
@@ -185,7 +176,9 @@ Camera commands are asynchronous: call `wait_idle` after `capture`, `m`, etc.
 socket in `$FILM_CAPTURE_SOCK`, or the default one.
 
 At startup the aperture is set to f/5.6 (`--aperture F` to change it, `--aperture keep`
-to leave the camera as it is). `p` / `P` step it; ISO is `o` / `O`.
+to leave the camera as it is). `p` / `P` step it; ISO is `o` / `O`. The status line shows the shutter speed of the
+last capture (read from its EXIF): the camera does not report the metered speed
+during live view, so the speed of the next capture cannot be known in advance.
 
 # Log file
 

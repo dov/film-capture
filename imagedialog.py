@@ -9,8 +9,8 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 gi.require_version('GdkPixbuf', '2.0')
-gi.require_version('Giv', '1.0')    # GI_TYPELIB_PATH is set by film-capture.py
-from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Giv
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+from scrollable_image import ScrollableImage
 
 import xmpmeta
 
@@ -58,8 +58,8 @@ class ImageDialog(Gtk.Window):
         self.set_destroy_with_parent(True)
         self.set_border_width(10)
 
-        # A giv viewer, so that the image can be zoomed and panned
-        self.viewer = Giv.ImageViewer()
+        # A ScrollableImage, so that the image can be zoomed and panned
+        self.viewer = ScrollableImage()
         self.render = None
         self.size = None             # (width, height) of the image file, or None
         self.orientation = 0
@@ -187,12 +187,13 @@ class ImageDialog(Gtk.Window):
         arr = self.developed.get(self.key) if self.mode == 'developed' else None
         embedded = self.dims(self.data.get('embedded_size'))
         if arr is not None:
-            self.viewer.set_image(self.data['render_developed'](arr, self.orientation))
+            self.viewer.set_pixbuf(self.data['render_developed'](arr, self.orientation),
+                                  keep_view=True)
             h, w = arr.shape[:2]
             self.view_label.set_text(f'Developed by darktable: {self.dims((w, h))} '
                                      '(reduced for viewing)')
             return
-        self.viewer.set_image(self.render(self.orientation))
+        self.viewer.set_pixbuf(self.render(self.orientation), keep_view=True)
         if self.mode == 'developed':
             self.view_label.set_text('Developing... Meanwhile the embedded JPEG is shown'
                                      + (f': {embedded}' if embedded else ''))

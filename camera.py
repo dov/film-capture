@@ -32,6 +32,7 @@
 ######################################################################
 
 import os
+import subprocess
 import sys
 import queue
 import threading
@@ -74,6 +75,17 @@ def _sharpness(jpeg):
     return float((np.diff(a, axis=1) ** 2).mean() + (np.diff(a, axis=0) ** 2).mean())
 
 
+def _exif_shutter(path):
+    '''The exposure time the picture was taken with, from its EXIF, e.g.
+    "1/160" (None if exiftool is missing or fails).'''
+    try:
+        out = subprocess.run(['exiftool', '-s3', '-ExposureTime', path],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out or None
+
+
 def _is_stable(history):
     '''True if the sharpness of the last AUTOFOCUS_STABLE_S seconds of frames
     varied less than AUTOFOCUS_STABLE_FRAC.'''
@@ -113,6 +125,9 @@ class CameraSession(threading.Thread):
         self.ev = None              # exposure compensation, e.g. "-0.3"
         self.aperture = None        # f-number as the camera reports it, e.g. "4"
         self.iso = None             # "Auto", "100", "125", ...
+        self.shutter = None         # shutter speed of the last capture, e.g. "1/125"
+        # (the camera does not report the metered speed while in live view:
+        # the property stays at its old value until after the exposure)
         self.iso_choices = []
         self.format = None          # the image format the camera reports
         self.live_started = None    # time of the first live view frame
@@ -174,9 +189,17 @@ class CameraSession(threading.Thread):
             self.cam = None
             raise CameraError(f'Cannot open the camera: {e}')
         # Without this libgphoto2 may wait forever for the picture
-        if self._get('capturetarget') != 'Memory card':
-            self._set('capturetarget', 'Memory card')
-        self._set_image_format()
+        # (Some cameras, e.g. PowerShots, have neither setting: not fatal.)
+        try:
+            if self._get('capturetarget') != 'Memory card':
+                self._set('capturetarget', 'Memory card')
+        except CameraError as e:
+            log.warning('Not setting the capture target: %s', e)
+        try:
+            self._set_image_format()
+        except CameraError as e:
+            self.format = None
+            log.warning('Not setting the image format: %s', e)
         try:
             self.ev = self._get('exposurecompensation')
         except CameraError:
@@ -430,7 +453,7 @@ class CameraSession(threading.Thread):
         '''Take a picture, download it to <stem>.<extension of the camera
         file> and delete it from the card.
 
-        Returns (local_path, camera_path).'''
+        Returns (local_path, camera_path, shutter speed used, from the EXIF)'''
         try:
             if autofocus:
                 self._cmd_autofocus()
@@ -452,7 +475,8 @@ class CameraSession(threading.Thread):
             except gp.GPhoto2Error as e:
                 raise CameraError(f'Saved {local}, but could not delete '
                                   f'{camera_path} from the card: {e}')
-            return local, camera_path
+            self.shutter = _exif_shutter(local)
+            return local, camera_path, self.shutter
         finally:
             # The camera keeps working for a while after the exposure
             # (events), and drops back to x1.
