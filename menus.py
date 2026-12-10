@@ -108,6 +108,7 @@ class Controls:
         bar.append(tools_menu)
         bar.append(self.menu('_Help', [
             ('_Keyboard shortcuts', 'F1', a.show_help),
+            ('_Documentation', '', a.show_docs),
         ]))
         return bar
 

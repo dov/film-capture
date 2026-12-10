@@ -1040,6 +1040,17 @@ class GTKApp:
         ("Esc", "Quit"),
     ]
 
+    def show_docs(self):
+        '''The documentation (README and docs/) in a window; toggles.'''
+        if getattr(self, 'docs_window', None):
+            self.docs_window.destroy()
+            return
+        import docviewer
+        win = docviewer.DocViewer(self.window)
+        win.on_close = lambda: setattr(self, 'docs_window', None)
+        self.docs_window = win
+        win.show_all()
+
     def show_help(self):
         # Non-modal: toggle a small window that doesn't take the keyboard.
         if getattr(self, 'help_window', None):
